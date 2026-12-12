@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "address-engine"
-version = "0.1.0"
+version = "0.0.1-dev"
 
 [[package]]
 name = "com-runtime"
-version = "0.1.0"
+version = "0.0.1-dev"
 dependencies = [
  "dplay-types",
  "win32-abi",
@@ -16,35 +16,35 @@ dependencies = [
 
 [[package]]
 name = "diagnostics"
-version = "0.1.0"
+version = "0.0.1-dev"
 
 [[package]]
 name = "dplay-lobby"
-version = "0.1.0"
+version = "0.0.1-dev"
 
 [[package]]
 name = "dplay-types"
-version = "0.1.0"
+version = "0.0.1-dev"
 
 [[package]]
 name = "dplay2"
-version = "0.1.0"
+version = "0.0.1-dev"
 
 [[package]]
 name = "dplay3"
-version = "0.1.0"
+version = "0.0.1-dev"
 
 [[package]]
 name = "dplay4"
-version = "0.1.0"
+version = "0.0.1-dev"
 
 [[package]]
 name = "dplay8"
-version = "0.1.0"
+version = "0.0.1-dev"
 
 [[package]]
 name = "dplayx"
-version = "0.1.0"
+version = "0.0.1-dev"
 dependencies = [
  "com-runtime",
  "dplay-types",
@@ -53,39 +53,39 @@ dependencies = [
 
 [[package]]
 name = "group-engine"
-version = "0.1.0"
+version = "0.0.1-dev"
 
 [[package]]
 name = "message-engine"
-version = "0.1.0"
+version = "0.0.1-dev"
 
 [[package]]
 name = "player-engine"
-version = "0.1.0"
+version = "0.0.1-dev"
 
 [[package]]
 name = "protocol-dp4"
-version = "0.1.0"
+version = "0.0.1-dev"
 
 [[package]]
 name = "protocol-dp8"
-version = "0.1.0"
+version = "0.0.1-dev"
 
 [[package]]
 name = "provider-api"
-version = "0.1.0"
+version = "0.0.1-dev"
 
 [[package]]
 name = "session-engine"
-version = "0.1.0"
+version = "0.0.1-dev"
 
 [[package]]
 name = "transport"
-version = "0.1.0"
+version = "0.0.1-dev"
 
 [[package]]
 name = "win32-abi"
-version = "0.1.0"
+version = "0.0.1-dev"
 dependencies = [
  "dplay-types",
 ]
