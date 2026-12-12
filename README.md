@@ -8,7 +8,7 @@
 
 [![Rust](https://img.shields.io/badge/Rust-1.100.1-dea584?logo=rust&logoColor=black)](https://www.rust-lang.org)
 [![Target](https://img.shields.io/badge/Windows-x86%20%7C%20PE32-0078D6?logo=windows&logoColor=white)](#)
-[![Status](https://img.shields.io/badge/Status-Beta-brightgreen)](#-status-at-a-glance)
+[![Status](https://img.shields.io/badge/Version-0.0.1--dev-blue)](#-status-at-a-glance)
 [![Verified](https://img.shields.io/badge/Windows%20CI-Fully%20Green-success)](#-verification)
 [![License](https://img.shields.io/badge/License-MIT-blue)](LICENSE)
 
@@ -123,12 +123,12 @@ Full evidence trail: **EV-001 … EV-056** in [`docs/DOC-018-evidence-register.m
 
 ## ⚠️ Honest Limitations
 
-This is a **Beta** (terminal-complete per **DEC-006**) — the maximum stage reachable without a legacy Windows oracle environment. Full register: [`docs/DOC-020-known-limitations-register.md`](docs/DOC-020-known-limitations-register.md).
+This is a **development build** (version **0.0.1-dev**; terminal-complete per **DEC-006**) — the maximum stage reachable without a legacy Windows oracle environment. Full register: [`docs/DOC-020-known-limitations-register.md`](docs/DOC-020-known-limitations-register.md).
 
 - ⚠️ **Windows 10+ only** — Rust std imports `bcryptprimitives.dll` + `api-ms-win-core-synch` (LoadLibrary fails on Windows 7/8).
 - ⚠️ **Oracle differential executed** (EV-052..054): side-by-side runs on a self-hosted Windows PC vs Microsoft's DLL; remaining divergences are documented in DOC-020 items 17–19 (QI identity/refcount model, DPID allocation, provider-form caps/addresses, activation on the oracle machine). Gates G3/G9/G11/G13/G14/G16 remain open pending review.
 - ❌ **Clean-machine COM activation unproven** — registration lifecycle is CI-verified on real Windows; activation is blocked on the CI image by an orphaned HKLM registration + non-elevated token.
-- ❌ **DPX1 is not Microsoft-wire-compatible** — it's a documented Beta design decision; the native wire format remains UNKNOWN pending differential capture.
+- ❌ **DPX1 is not Microsoft-wire-compatible** — it's a documented development design decision; the native wire format remains UNKNOWN pending differential capture.
 - ❌ **No reliability/fragmentation/auth yet** — transport is unreliable UDP; oversized payloads (>65,490 B) return `DPERR_SENDTOOBIG` instead of fragmenting; no HMAC/token (DPX1 v2 scope).
 - ❌ **No DP8 runtime** — out of scope per DEC-007, inventoried from public headers only ([`evidence/interfaces/dp8-inventory.*`](evidence/interfaces/dp8-inventory.json)).
 - ⚠️ **Performance measured, thresholds not invented** — ours-vs-Microsoft baselines on the borrowed oracle PC (EV-054) and ours-only on `windows-latest` (EV-056: send/recv 0.61µs/op); no pass/fail thresholds are claimed (§5.3).
