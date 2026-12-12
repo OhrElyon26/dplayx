@@ -65,6 +65,17 @@ fn load(dllpath: &str) -> (*mut u8, *mut u8) {
         let mut obj: *mut u8 = std::ptr::null_mut();
         let hr = create(&MODEM, &mut obj, std::ptr::null_mut());
         assert_eq!(hr, 0, "DirectPlayCreate hr={hr:#x}");
+        // B-06/EV-053: DirectPlayCreate returns the Unicode
+        // (IID_IDirectPlay4) object; this harness speaks ANSI
+        // strings, so switch to the QI'd IID_IDirectPlay4A object
+        // (same pattern as winetest/perf). Feeding ANSI DPNAMEs to
+        // the Unicode slots reads them as UTF-16 garbage.
+        const IID4A: G = G { d1: 0x0ab1c531, d2: 0x4745, d3: 0x11d1, d4: [0xa7, 0xa1, 0x00, 0x00, 0xf8, 0x03, 0xab, 0xfc] };
+        let qi_fn: unsafe extern "system" fn(*mut u8, *const G, *mut *mut u8) -> u32 = slot(obj, 0);
+        let mut o4a: *mut u8 = std::ptr::null_mut();
+        if qi_fn(obj, &IID4A, &mut o4a) == 0 && !o4a.is_null() {
+            obj = o4a;
+        }
         (dll, obj)
     }
 }
