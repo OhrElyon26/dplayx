@@ -9,7 +9,7 @@
 [![Rust](https://img.shields.io/badge/Rust-1.100.1-dea584?logo=rust&logoColor=black)](https://www.rust-lang.org)
 [![Target](https://img.shields.io/badge/Windows-x86%20%7C%20PE32-0078D6?logo=windows&logoColor=white)](#)
 [![Status](https://img.shields.io/badge/Status-Beta-brightgreen)](#-status-at-a-glance)
-[![Verified](https://img.shields.io/badge/Wine%20Smoke-65%2F65%20PASS-success)](#-verification)
+[![Verified](https://img.shields.io/badge/Windows%20CI-Fully%20Green-success)](#-verification)
 [![License](https://img.shields.io/badge/License-MIT-blue)](LICENSE)
 
 **Built entirely from the Linux terminal** 🐧➡️🪟 — cross-compiled with `cargo-xwin`, verified under Wine 9.0 **and on genuine Microsoft Windows** (GitHub Actions `windows-latest`, fresh VM per run: native tests, smoke suite, two-process nettest, registration lifecycle).
@@ -29,15 +29,15 @@ Approved blueprint: [`docs/DPLAYX-SDLC-001-blueprint-v1.0.md`](docs/DPLAYX-SDLC-
 | 🎛️ IDirectPlay4A — all 53 slots | ✅ Implemented, **0 stubs** |
 | 🛋️ Lobby object | ✅ QI family + `EnumAddress` |
 | 🌐 UDP transport "DPX1" | ✅ Two-process ping/pong; session-password JOIN gate |
-| 🧪 Wine smoke suite | ✅ **68/68 PASS** |
-| 🪟 Real-Windows verification | ✅ CI-verified (tests/smoke/nettest/registration) + oracle differential & perf baselines executed on a self-hosted Windows PC vs Microsoft's DLL (EV-052..054); clean-machine activation still pending |
+| 🧪 Real-Windows smoke suite | ✅ **FAILS=0** (69 checks PASS, CI run 49004917510) |
+| 🪟 Real-Windows verification | ✅ CI fully green (tests/build/smoke/nettest/registration/perf, EV-056) + oracle differential & perf baselines executed on a self-hosted Windows PC vs Microsoft's DLL (EV-052..054); clean-machine activation still pending |
 | 🎱 DirectPlay 8 | ⏳ Out of scope — declared Unsupported (DEC-007), inventoried only |
 
 ---
 
 ## ✨ What's Implemented
 
-- 🎛️ **Complete DP4A surface** — session/player/group lifecycle, FIFO messaging with `SendEx` message IDs and cancellation, connection settings, chat messages, secure open, QI identity across the DP4 family, and a working COM class factory.
+- 🎛️ **Complete DP4A surface** — session/player/group lifecycle, FIFO messaging with `SendEx` message IDs and cancellation, connection settings, chat messages, secure open, QI identity across the DP4 family (separate ANSI IID4A and Unicode IID4 objects/vtables), DPMSG_* system messages, and a working COM class factory.
 - 🛋️ **Lobby object** — `QueryInterface` for the lobby family plus a real slot-5 `EnumAddress` chunk-walk. (Slots beyond 18 are inventoried with UNKNOWN arity in [`evidence/interfaces/lobby-catalogue.*`](evidence/interfaces/lobby-catalogue.json).)
 - 🌐 **Phase 11 UDP transport** — host listener on port **47747**, broadcast discovery, JOIN with host-assigned player IDs and **session-password enforcement**, MSG routing between processes (host-relayed). Wire format documented in [`evidence/interfaces/udp-protocol.md`](evidence/interfaces/udp-protocol.md).
 - 🔐 **FFI safety guards** — panic containment at the ABI boundary (`catch_ffi` → `DPERR_EXCEPTION`), null-checked buffer helpers, checked address builders, aggregation rejection, NULL-callback guards, fallible ID allocation, host-aware `DPCAPS_ISHOST`, refcount-aware `DllCanUnloadNow`.
@@ -89,17 +89,18 @@ All executed on **2026-12-12** (Linux Codespace → cargo-xwin → Wine 9.0, plu
 
 | Check | Result |
 |---|---|
-| `cargo test --workspace` | ✅ exit 0 (com-runtime 32 tests, dplayx 5, others) |
-| `cargo clippy --workspace --all-targets` | ✅ 0 warnings |
+| `cargo test --workspace` | ✅ exit 0 (77 tests: com-runtime 51, dplayx 5, others) |
+| `cargo clippy --workspace --all-targets` | ✅ exit 0 (7 style warnings) |
 | `cargo fmt --all --check` | ✅ clean |
-| Wine smoke (debug + release DLL) | ✅ **68/68 PASS** |
+| Real-Windows smoke (windows-latest CI, run 49004917510) | ✅ **FAILS=0** (69 checks PASS) |
 | Two-process networking (discover → join → ping/pong) | ✅ both processes exit 0 (Wine + real Windows CI) |
-| Real-Windows CI (native tests, MSVC build, smoke, nettest, registration) | ✅ green — latest runs recorded in DOC-018 (EV-035…054) |
+| Perf harness (real Windows) | ✅ PERF_DONE ok=true — send/recv 0.61µs/op, enum_players 0.32µs/op (EV-056) |
+| Real-Windows CI (native tests, MSVC build, ordinals, static CRT, smoke, nettest, registration, perf) | ✅ fully green — latest run 49004917510, recorded in DOC-018 (EV-056) |
 | Clean-copy build from tracked files only | ✅ exit 0 |
 
-🔏 Prebuilt DLL SHA-256: `dplayx.dll` (cargo-xwin) `4cc5a1c1d9e91c877c0141c1902fed77605f26fe011a2fb84d4a5997ff46a1a2` · `dplayx-windows-native.dll` (CI MSVC, run 48985296305) `d53ba500a21ea11a6c156b7d5cfbc7a788995873d64d5e1f1d35337a35943845`
+🔏 Archived evidence-build SHA-256: `dplayx.dll` (cargo-xwin) `4cc5a1c1d9e91c877c0141c1902fed77605f26fe011a2fb84d4a5997ff46a1a2` · `dplayx-windows-native.dll` (CI MSVC, run 48985296305) `d53ba500a21ea11a6c156b7d5cfbc7a788995873d64d5e1f1d35337a35943845` — current-code builds are the `windows-native-evidence` artifact of CI run 49004917510.
 
-Full evidence trail: **EV-001 … EV-054** in [`docs/DOC-018-evidence-register.md`](docs/DOC-018-evidence-register.md) · test logs & harnesses in [`evidence/tests/`](evidence/tests/)
+Full evidence trail: **EV-001 … EV-056** in [`docs/DOC-018-evidence-register.md`](docs/DOC-018-evidence-register.md) · test logs & harnesses in [`evidence/tests/`](evidence/tests/)
 
 ---
 
@@ -130,7 +131,7 @@ This is a **Beta** (terminal-complete per **DEC-006**) — the maximum stage rea
 - ❌ **DPX1 is not Microsoft-wire-compatible** — it's a documented Beta design decision; the native wire format remains UNKNOWN pending differential capture.
 - ❌ **No reliability/fragmentation/auth yet** — transport is unreliable UDP; oversized payloads (>65,490 B) return `DPERR_SENDTOOBIG` instead of fragmenting; no HMAC/token (DPX1 v2 scope).
 - ❌ **No DP8 runtime** — out of scope per DEC-007, inventoried from public headers only ([`evidence/interfaces/dp8-inventory.*`](evidence/interfaces/dp8-inventory.json)).
-- ❌ **No performance baselines** — thresholds are never invented (§5.3); measurement on the original runtime is still pending.
+- ⚠️ **Performance measured, thresholds not invented** — ours-vs-Microsoft baselines on the borrowed oracle PC (EV-054) and ours-only on `windows-latest` (EV-056: send/recv 0.61µs/op); no pass/fail thresholds are claimed (§5.3).
 - 🧪 **Wine results are development evidence only** — never presented as observations of Microsoft's runtime.
 
 ---
@@ -147,7 +148,7 @@ This is a **Beta** (terminal-complete per **DEC-006**) — the maximum stage rea
 | [`DOC-006`](docs/DOC-006-com-abi-interface-control-document.md) | COM/ABI interface control |
 | [`DOC-012`](docs/DOC-012-requirements-traceability-matrix.md) | Traceability matrix (RTM) |
 | [`DOC-016`](docs/DOC-016-risk-register.md) | Risk register (R-001…R-018) |
-| [`DOC-018`](docs/DOC-018-evidence-register.md) | Evidence register (EV-001…EV-054) |
+| [`DOC-018`](docs/DOC-018-evidence-register.md) | Evidence register (EV-001…EV-056) |
 | [`DOC-019`](docs/DOC-019-compatibility-matrix.md) | Compatibility matrix (environments, surfaces, §18.2 status) |
 | [`DOC-020`](docs/DOC-020-known-limitations-register.md) | Known limitations register |
 | [`decision-log`](docs/decision-log.md) | DEC-001…DEC-007 |
