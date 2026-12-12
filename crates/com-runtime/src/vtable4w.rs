@@ -907,15 +907,27 @@ unsafe extern "system" fn enum_sessions_cb_w(
         core::mem::size_of::<DpSessionDesc2>()
     };
     let src = unsafe { std::slice::from_raw_parts(desc as *const u8, fixed) };
+    // BUGFIX (bug hunt): the ANSI impl's desc.session_name points
+    // into a SEPARATE allocation (name_buf), not at desc+80 — reading
+    // the name by offset from the desc base therefore always yielded
+    // an empty name for W callers. Read through the pointer instead
+    // (bounded), and convert the password the same way.
     let name_ptr = unsafe { read_ptr_field(src, 48) };
-    let name_off = name_ptr.wrapping_sub(desc as *const u8 as usize);
-    let name = if name_off < src.len() {
-        ansi_cstr_in(src, name_off)
+    let name = if name_ptr != 0 {
+        unsafe { ansi_cstr_bounded(name_ptr as *const u8) }
+    } else {
+        String::new()
+    };
+    let pass_ptr = unsafe { read_ptr_field(src, 48 + ptr_size()) };
+    let pass = if pass_ptr != 0 {
+        unsafe { ansi_cstr_bounded(pass_ptr as *const u8) }
     } else {
         String::new()
     };
     let units: Vec<u16> = name.encode_utf16().collect();
-    let total = fixed + (units.len() + 1) * 2;
+    let punits: Vec<u16> = pass.encode_utf16().collect();
+    let pass_bytes = if pass_ptr != 0 { (punits.len() + 1) * 2 } else { 0 };
+    let total = fixed + (units.len() + 1) * 2 + pass_bytes;
     let mut buf = vec![0u8; total];
     buf[..fixed].copy_from_slice(src);
     let dst = unsafe {
@@ -925,7 +937,17 @@ unsafe extern "system" fn enum_sessions_cb_w(
     dst[units.len()] = 0;
     let buf_base = buf.as_ptr() as usize;
     put_ptr_field(&mut buf, 48, buf_base + fixed);
-    put_ptr_field(&mut buf, 48 + ptr_size(), 0);
+    if pass_ptr != 0 {
+        let poff = fixed + (units.len() + 1) * 2;
+        let pdst = unsafe {
+            std::slice::from_raw_parts_mut(buf.as_mut_ptr().add(poff) as *mut u16, punits.len() + 1)
+        };
+        pdst[..punits.len()].copy_from_slice(&punits);
+        pdst[punits.len()] = 0;
+        put_ptr_field(&mut buf, 48 + ptr_size(), buf_base + poff);
+    } else {
+        put_ptr_field(&mut buf, 48 + ptr_size(), 0);
+    }
     unsafe {
         real(
             buf.as_ptr() as *const DpSessionDesc2,
@@ -1110,3 +1132,89 @@ pub static DP_VTABLE_W: DpVtbl4A = DpVtbl4A {
     slot_51_cancel_message: session::cancel_message,
     slot_52_cancel_priority: session::cancel_priority,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Mutex, OnceLock};
+
+    fn recorded() -> &'static Mutex<Vec<(String, String)>> {
+        static R: OnceLock<Mutex<Vec<(String, String)>>> = OnceLock::new();
+        R.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    unsafe fn read_wide(ptr: usize) -> String {
+        if ptr == 0 {
+            return String::new();
+        }
+        let mut units = Vec::new();
+        for i in 0..256usize {
+            let u = unsafe { *(ptr as *const u16).add(i) };
+            if u == 0 {
+                break;
+            }
+            units.push(u);
+        }
+        String::from_utf16_lossy(&units)
+    }
+
+    unsafe extern "system" fn record_cb(
+        desc: *const DpSessionDesc2,
+        _to: *mut u32,
+        _flags: u32,
+        _ctx: *mut c_void,
+    ) -> i32 {
+        let ps = ptr_size();
+        let name_ptr = unsafe { read_ptr_at(desc as *const u8, 48) };
+        let pass_ptr = unsafe { read_ptr_at(desc as *const u8, 48 + ps) };
+        recorded()
+            .lock()
+            .unwrap()
+            .push((unsafe { read_wide(name_ptr) }, unsafe { read_wide(pass_ptr) }));
+        1
+    }
+
+    #[test]
+    fn enum_sessions_cb_w_converts_name_and_password_pointers() {
+        // Regression: the ANSI impl stores session_name/password in
+        // SEPARATE allocations; the W trampoline must read through
+        // those pointers, not by offset from the desc base.
+        recorded().lock().unwrap().clear();
+        let cname = std::ffi::CString::new("RoomW").unwrap();
+        let cpass = std::ffi::CString::new("secret").unwrap();
+        let desc = DpSessionDesc2 {
+            dw_size: 80,
+            dw_flags: 0,
+            guid_instance: Guid::ZERO,
+            guid_application: Guid::ZERO,
+            dw_max_players: 4,
+            dw_current_players: 1,
+            session_name: cname.as_ptr() as *mut u8,
+            password: cpass.as_ptr() as *mut u8,
+            dw_reserved1: 0,
+            dw_reserved2: 0,
+            dw_user1: 0,
+            dw_user2: 0,
+            dw_user3: 0,
+            dw_user4: 0,
+        };
+        let ctx = CbCtx {
+            cb: record_cb as *const () as usize,
+            ctx: 0,
+        };
+        let mut timeout: u32 = 0;
+        let cont = unsafe {
+            enum_sessions_cb_w(
+                &desc,
+                &mut timeout,
+                0,
+                &ctx as *const CbCtx as *mut c_void,
+            )
+        };
+        assert_eq!(cont, 1);
+        let rec = recorded().lock().unwrap();
+        assert_eq!(rec.len(), 1);
+        assert_eq!(rec[0].0, "RoomW");
+        assert_eq!(rec[0].1, "secret");
+    }
+}
