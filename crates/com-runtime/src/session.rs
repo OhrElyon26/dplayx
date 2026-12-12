@@ -2363,7 +2363,7 @@ fn conn_read_ptr(buf: &[u8], off: usize) -> usize {
         if off + 8 <= buf.len() {
             b.copy_from_slice(&buf[off..off + 8]);
         }
-        usize::from_le_bytes(b)
+        u64::from_le_bytes(b) as usize
     }
 }
 

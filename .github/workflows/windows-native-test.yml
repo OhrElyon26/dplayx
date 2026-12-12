@@ -116,6 +116,13 @@ jobs:
         shell: bash
         run: rustc --edition 2024 -O --target i686-pc-windows-msvc evidence/tests/perf-main.rs -o perf.exe
 
+      - name: Perf harness on real Windows
+        shell: bash
+        run: |
+          set -o pipefail
+          timeout 180 ./perf.exe "$PWD/target/i686-pc-windows-msvc/release/dplayx.dll" | tee perf-ours.txt
+          grep -q '^PERF_DONE ok=true' perf-ours.txt && echo PERF_PASS || (echo PERF_FAIL; exit 1)
+
       - name: Upload artifacts
         if: always()
         uses: actions/upload-artifact@v4
@@ -130,6 +137,7 @@ jobs:
             comtest.txt
             regtest-register.txt
             regtest-unregister.txt
+            perf-ours.txt
             perf.exe
             winetest.exe
             nettest.exe
