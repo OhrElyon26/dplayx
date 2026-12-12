@@ -21,3 +21,9 @@ members = [
     "crates/diagnostics",
     "dll/dplayx",
 ]
+
+# B-30: catch_ffi containment depends on panic=unwind. Pin it so a
+# future profile tweak to panic="abort" cannot silently turn every
+# contained panic into a process abort.
+[profile.release]
+panic = "unwind"

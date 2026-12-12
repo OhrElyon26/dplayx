@@ -13,6 +13,7 @@ pub mod lobby;
 pub mod session;
 pub mod transport;
 pub mod vtable4a;
+pub mod vtable4w;
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -52,6 +53,17 @@ pub fn qi_whitelisted(iid: &Guid) -> bool {
     .contains(iid)
 }
 
+/// Unicode IIDs served by the Unicode vtable (B-06): the
+/// non-"A"-suffixed IDirectPlay2/3/4 interfaces.
+pub fn qi_is_wide(iid: &Guid) -> bool {
+    [
+        guids::IID_IDirectPlay2,
+        guids::IID_IDirectPlay3,
+        guids::IID_IDirectPlay4,
+    ]
+    .contains(iid)
+}
+
 pub fn lobby_iid(iid: &Guid) -> bool {
     [
         guids::IID_IDirectPlayLobby,
@@ -82,11 +94,6 @@ pub(crate) fn object() -> &'static DpObject {
     })
 }
 
-/// Canonical singleton object pointer (same identity for every IID, MO-03).
-pub fn object_ptr() -> *mut c_void {
-    object() as *const DpObject as *mut c_void
-}
-
 pub fn record_provider(guid: &Guid) {
     let mut w = object().provider.write().unwrap_or_else(|e| e.into_inner());
     *w = *guid;
@@ -96,7 +103,9 @@ pub fn recorded_provider() -> Guid {
     *object().provider.read().unwrap_or_else(|e| e.into_inner())
 }
 
-fn addref_count() -> u32 {
+/// AddRef on the singleton DirectPlay object (B-12.1: every
+/// creation path must hand out a counted reference).
+pub fn addref_count() -> u32 {
     object().refcount.fetch_add(1, Ordering::SeqCst) + 1
 }
 
@@ -215,7 +224,15 @@ unsafe fn qi_impl(_this: *mut c_void, iid: *const Guid, ppv: *mut *mut c_void) -
         return HResult::E_INVALIDARG.0;
     }
     let iid_ref = unsafe { &*iid };
-    if qi_whitelisted(iid_ref) {
+    // B-06: Unicode IIDs (and IUnknown, whose identity is the
+    // create/base pointer) resolve to the Unicode object/header;
+    // ANSI IIDs to the ANSI object. Microsoft's create pointer is
+    // NOT the IID4A pointer (EV-053), so the headers differ.
+    if qi_is_wide(iid_ref) || *iid_ref == IID_IUNKNOWN {
+        addref_count();
+        unsafe { *ppv = com_object_ptr_w() };
+        HResult::S_OK.0
+    } else if qi_whitelisted(iid_ref) {
         addref_count();
         unsafe { *ppv = com_object_ptr() };
         HResult::S_OK.0
@@ -259,11 +276,17 @@ unsafe fn get_caps_impl(_this: *mut c_void, caps: *mut DpCaps, flags: u32) -> u3
         // address and expect 40 written there with
         // DPERR_BUFFERTOOSMALL. (shc-p2p-hd v1.0.7 field report:
         // the retail game's caps probe passes a stack address here
-        // and crashes if the size is NOT written — their dll had a
-        // heuristic that skipped the write; ours always writes.)
-        // write_u32 is null-safe when the caller passes 0.
-        unsafe { write_u32(flags as *mut u32, 40) };
-        return hresults::DPERR_BUFFERTOOSMALL.0;
+        // and crashes if the size is NOT written.)
+        // B-13: only treat dwFlags as that pointer when it looks
+        // like one (aligned, beyond the first page): legal flag
+        // values (0, DPGETCAPS_GUARANTEED=1) must never be written
+        // through — address 1 would fault (catch_ffi cannot
+        // contain an SEH/access violation).
+        if flags > 0xFFFF && flags.is_multiple_of(4) {
+            unsafe { write_u32(flags as *mut u32, 40) };
+            return hresults::DPERR_BUFFERTOOSMALL.0;
+        }
+        return hresults::DPERR_INVALIDPARAMS.0;
     }
     let target = unsafe { &mut *caps };
     fill_caps(target, session::is_hosting());
@@ -430,6 +453,20 @@ pub fn com_object_ptr() -> *mut c_void {
     h as *const DpObjectHeader as *mut c_void
 }
 
+static OBJECT_HEADER_W: OnceLock<DpObjectHeader> = OnceLock::new();
+
+/// Unicode object pointer (B-06): separate header with the
+/// Unicode vtable. This is the DirectPlayCreate/base identity —
+/// QI(IID_IDirectPlay4) returns it (EV-053 oracle identity),
+/// QI(IID_IDirectPlay4A) returns the ANSI header instead.
+pub fn com_object_ptr_w() -> *mut c_void {
+    let h = OBJECT_HEADER_W.get_or_init(|| DpObjectHeader {
+        vtable: &vtable4w::DP_VTABLE_W,
+        inner: object(),
+    });
+    h as *const DpObjectHeader as *mut c_void
+}
+
 // ---------------------------------------------------------------- factory
 
 #[repr(C)]
@@ -554,7 +591,12 @@ unsafe fn factory_create_instance_impl(
         return HResult::E_INVALIDARG.0;
     }
     let iid_ref = unsafe { &*iid };
-    if qi_whitelisted(iid_ref) {
+    // B-06: Unicode IIDs instantiate the Unicode object.
+    if qi_is_wide(iid_ref) {
+        addref_count();
+        unsafe { *out = com_object_ptr_w() };
+        HResult::S_OK.0
+    } else if qi_whitelisted(iid_ref) {
         addref_count();
         unsafe { *out = com_object_ptr() };
         HResult::S_OK.0
@@ -596,12 +638,14 @@ pub fn factory_ptr() -> *mut c_void {
 }
 
 /// DllGetClassObject logic (DOC-005 §2.3): validate CLSID, then IID.
+/// B-27: IID_IUnknown is a legal class-object query (COM convention).
 pub fn get_class_object(clsid: &Guid, iid: &Guid) -> Result<*mut c_void, u32> {
     let valid = *clsid == guids::CLSID_DirectPlay || *clsid == guids::CLSID_DirectPlayLobby;
     if !valid {
         return Err(0x8004_0111); // CLASS_E_CLASSNOTAVAILABLE
     }
-    if *iid == IID_ICLASSFACTORY {
+    if *iid == IID_ICLASSFACTORY || *iid == IID_IUNKNOWN {
+        factory_obj().refcount.fetch_add(1, Ordering::SeqCst);
         Ok(factory_ptr())
     } else {
         Err(hresults::DPERR_NOINTERFACE.0)
@@ -618,6 +662,35 @@ mod tests {
         assert!(qi_whitelisted(&guids::IID_IDirectPlay4A));
         assert!(!qi_whitelisted(&guids::IID_IDirectPlayLobby3));
         assert!(lobby_iid(&guids::IID_IDirectPlayLobby3));
+    }
+
+    #[test]
+    fn qi_routes_unicode_and_ansi_to_distinct_headers() {
+        // B-06: IID4 -> Unicode header (the create identity),
+        // IID4A -> ANSI header, IUnknown -> Unicode header.
+        let mut out: *mut c_void = std::ptr::null_mut();
+        let hr = unsafe {
+            qi_impl(
+                std::ptr::null_mut(),
+                &guids::IID_IDirectPlay4 as *const Guid,
+                &mut out,
+            )
+        };
+        assert_eq!(hr, HResult::S_OK.0);
+        assert_eq!(out, com_object_ptr_w());
+        let hr = unsafe {
+            qi_impl(
+                std::ptr::null_mut(),
+                &guids::IID_IDirectPlay4A as *const Guid,
+                &mut out,
+            )
+        };
+        assert_eq!(hr, HResult::S_OK.0);
+        assert_eq!(out, com_object_ptr());
+        assert_ne!(com_object_ptr(), com_object_ptr_w());
+        let hr = unsafe { qi_impl(std::ptr::null_mut(), &IID_IUNKNOWN as *const Guid, &mut out) };
+        assert_eq!(hr, HResult::S_OK.0);
+        assert_eq!(out, com_object_ptr_w());
     }
 
     #[test]

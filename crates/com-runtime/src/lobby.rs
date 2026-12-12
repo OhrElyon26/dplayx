@@ -216,10 +216,12 @@ unsafe fn enum_address_impl(
         let chunk = unsafe { addr.add(off) };
         let data_size = unsafe { std::ptr::read_unaligned(chunk.add(16) as *const u32) } as usize;
         let Some(next) = off.checked_add(20).and_then(|v| v.checked_add(data_size)) else {
-            return hresults::DPERR_GENERIC.0;
+            // B-27: a chunk list that overruns its buffer is an
+            // invalid parameter, not a generic failure.
+            return hresults::DPERR_INVALIDPARAMS.0;
         };
         if next > total {
-            return hresults::DPERR_GENERIC.0;
+            return hresults::DPERR_INVALIDPARAMS.0;
         }
         let cont = unsafe { cb(chunk as *const Guid, data_size as u32, chunk.add(20), ctx) };
         if cont == 0 {

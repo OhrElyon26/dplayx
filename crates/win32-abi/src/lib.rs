@@ -39,6 +39,96 @@ pub unsafe fn write_u32(ptr: *mut u32, val: u32) -> bool {
     }
 }
 
+/// Decode ANSI (Windows code page 1252) bytes to a Rust string.
+/// Bug-hunt B-14: names/passwords/chat arrive in the system code
+/// page, not UTF-8; `from_utf8_lossy` replaced bytes >= 0x80 with
+/// U+FFFD irreversibly. CP1252 decode is byte-preserving: every
+/// byte maps to exactly one char and [`ansi_encode`] inverts it
+/// (undefined bytes 0x81/0x8D/0x8F/0x90/0x9D map to the C1 controls
+/// of the same value, per the WHATWG encoding standard).
+pub fn ansi_decode(bytes: &[u8]) -> String {
+    bytes.iter().map(|&b| ansi_decode_byte(b)).collect()
+}
+
+fn ansi_decode_byte(b: u8) -> char {
+    match b {
+        0x80 => '\u{20AC}',
+        0x82 => '\u{201A}',
+        0x83 => '\u{0192}',
+        0x84 => '\u{201E}',
+        0x85 => '\u{2026}',
+        0x86 => '\u{2020}',
+        0x87 => '\u{2021}',
+        0x88 => '\u{02C6}',
+        0x89 => '\u{2030}',
+        0x8A => '\u{0160}',
+        0x8B => '\u{2039}',
+        0x8C => '\u{0152}',
+        0x8E => '\u{017D}',
+        0x91 => '\u{2018}',
+        0x92 => '\u{2019}',
+        0x93 => '\u{201C}',
+        0x94 => '\u{201D}',
+        0x95 => '\u{2022}',
+        0x96 => '\u{2013}',
+        0x97 => '\u{2014}',
+        0x98 => '\u{02DC}',
+        0x99 => '\u{2122}',
+        0x9A => '\u{0161}',
+        0x9B => '\u{203A}',
+        0x9C => '\u{0153}',
+        0x9E => '\u{017E}',
+        0x9F => '\u{0178}',
+        _ => b as char,
+    }
+}
+
+/// Encode a string previously produced by [`ansi_decode`] back to
+/// CP1252 bytes. Characters with no CP1252 mapping fall back to
+/// their UTF-8 bytes (they cannot arise from ANSI input; this only
+/// affects locally-created Unicode names, which the ANSI ABI
+/// cannot represent anyway — B-06).
+pub fn ansi_encode(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\u{20AC}' => out.push(0x80),
+            '\u{201A}' => out.push(0x82),
+            '\u{0192}' => out.push(0x83),
+            '\u{201E}' => out.push(0x84),
+            '\u{2026}' => out.push(0x85),
+            '\u{2020}' => out.push(0x86),
+            '\u{2021}' => out.push(0x87),
+            '\u{02C6}' => out.push(0x88),
+            '\u{2030}' => out.push(0x89),
+            '\u{0160}' => out.push(0x8A),
+            '\u{2039}' => out.push(0x8B),
+            '\u{0152}' => out.push(0x8C),
+            '\u{017D}' => out.push(0x8E),
+            '\u{2018}' => out.push(0x91),
+            '\u{2019}' => out.push(0x92),
+            '\u{201C}' => out.push(0x93),
+            '\u{201D}' => out.push(0x94),
+            '\u{2022}' => out.push(0x95),
+            '\u{2013}' => out.push(0x96),
+            '\u{2014}' => out.push(0x97),
+            '\u{02DC}' => out.push(0x98),
+            '\u{2122}' => out.push(0x99),
+            '\u{0161}' => out.push(0x9A),
+            '\u{203A}' => out.push(0x9B),
+            '\u{0153}' => out.push(0x9C),
+            '\u{017E}' => out.push(0x9E),
+            '\u{0178}' => out.push(0x9F),
+            c if (c as u32) <= 0xFF => out.push(c as u8),
+            c => {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+    }
+    out
+}
+
 /// Serialize a GUID in Windows memory layout (LE fields, then 8 raw bytes).
 pub fn guid_bytes(g: &Guid) -> [u8; 16] {
     let mut out = [0u8; 16];
@@ -219,9 +309,25 @@ pub mod registry {
                 } else {
                     let key_path = format!(r"Software\Classes\CLSID\{clsid_s}");
                     let key_w = wide(&key_path);
-                    if RegDeleteTreeW(HKCU, key_w.as_ptr()) != ERROR_SUCCESS {
+                    // B-26: unregistering a key that does not exist
+                    // (RegDeleteTreeW -> ERROR_FILE_NOT_FOUND) is
+                    // success by COM convention, not failure.
+                    const ERROR_FILE_NOT_FOUND: i32 = 2;
+                    let rc = RegDeleteTreeW(HKCU, key_w.as_ptr());
+                    if rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND {
                         ok = false;
                     }
+                }
+            }
+            if register && !ok {
+                // B-26: roll back a half-registered state (first
+                // CLSID written, second failed) instead of leaving
+                // one CLSID registered and reporting failure.
+                for clsid in [&CLSID_DirectPlay, &CLSID_DirectPlayLobby] {
+                    let clsid_s = clsid_string(clsid);
+                    let key_path = format!(r"Software\Classes\CLSID\{clsid_s}");
+                    let key_w = wide(&key_path);
+                    let _ = RegDeleteTreeW(HKCU, key_w.as_ptr());
                 }
             }
             ok
@@ -249,5 +355,15 @@ mod tests {
         assert_eq!(&out[0..4], &[0x60, 0xa7, 0xea, 0x44]);
         assert_eq!(&out[16..20], &4u32.to_le_bytes());
         assert_eq!(&out[20..24], &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn ansi_cp1252_roundtrips_all_bytes() {
+        // B-14: every byte 0x01..=0xFF survives decode->encode
+        // (0x00 excluded: C-string terminator, never carried).
+        let bytes: Vec<u8> = (1u8..=255).collect();
+        let s = ansi_decode(&bytes);
+        assert_eq!(ansi_encode(&s), bytes);
+        assert_eq!(ansi_decode(b"Jos\xE9"), "Jos\u{00E9}");
     }
 }

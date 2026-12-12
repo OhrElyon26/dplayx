@@ -9,7 +9,39 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 
 use dplay_types::{DpName, DpSessionDesc2, Guid, HResult, guids, hresults};
-use win32_abi::{append_chunk, catch_ffi, read_u32, write_u32};
+use win32_abi::{ansi_decode, ansi_encode, append_chunk, catch_ffi, read_u32, write_u32};
+
+// Header constants (dplay.h, ReactOS/Wine transcription cross-checked
+// 2026-12-12 for the bug-hunt fixes; values cited per item below).
+pub const DPSESSION_NEWPLAYERSDISABLED: u32 = 0x0000_0001;
+pub const DPSESSION_JOINDISABLED: u32 = 0x0000_0020;
+pub const DPSESSION_PASSWORDREQUIRED: u32 = 0x0000_0400;
+pub const DPPLAYER_LOCAL: u32 = 0x0000_0008; // == DPENUMPLAYERS_LOCAL / DPGROUP_LOCAL
+pub const DPENUMPLAYERS_LOCAL: u32 = 0x0000_0008;
+pub const DPENUMPLAYERS_REMOTE: u32 = 0x0000_0010;
+pub const DPENUMSESSIONS_AVAILABLE: u32 = 0x0000_0001;
+pub const DPENUMSESSIONS_ALL: u32 = 0x0000_0002;
+pub const DPENUMSESSIONS_ASYNC: u32 = 0x0000_0010;
+pub const DPENUMSESSIONS_STOPASYNC: u32 = 0x0000_0020;
+pub const DPENUMSESSIONS_PASSWORDREQUIRED: u32 = 0x0000_0040;
+pub const DPESC_TIMEDOUT: u32 = 0x0000_0001;
+pub const DPPLAYERTYPE_GROUP: u32 = 0x0000_0000;
+pub const DPPLAYERTYPE_PLAYER: u32 = 0x0000_0001;
+pub const DPRECEIVE_TOPLAYER: u32 = 0x0000_0002;
+pub const DPRECEIVE_FROMPLAYER: u32 = 0x0000_0004;
+pub const DPRECEIVE_PEEK: u32 = 0x0000_0008;
+pub const DPID_SYSMSG: u32 = 0;
+pub const DPSYS_CREATEPLAYERORGROUP: u32 = 0x0003;
+pub const DPSYS_DESTROYPLAYERORGROUP: u32 = 0x0005;
+pub const DPSYS_ADDPLAYERTOGROUP: u32 = 0x0007;
+pub const DPSYS_DELETEPLAYERFROMGROUP: u32 = 0x0021;
+pub const DPSYS_SESSIONLOST: u32 = 0x0031;
+pub const DPSYS_SETPLAYERORGROUPDATA: u32 = 0x0102;
+pub const DPSYS_SETPLAYERORGROUPNAME: u32 = 0x0103;
+pub const DPSYS_ADDGROUPTOGROUP: u32 = 0x0105;
+pub const DPSYS_DELETEGROUPFROMGROUP: u32 = 0x0106;
+pub const DPSYS_CHAT: u32 = 0x0109;
+pub const DPSYS_SETGROUPOWNER: u32 = 0x010A;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SessionState {
@@ -24,6 +56,13 @@ pub struct PlayerInfo {
     pub data: Vec<u8>,
     pub flags: u32,
     pub account: Vec<u8>,
+    /// B-02: created on this endpoint (CreatePlayer) vs learned
+    /// remotely (JOIN roster / host-side joins). Drives delivery
+    /// decisions, enum local/remote filters and Send validation.
+    pub local: bool,
+    /// B-10: application event handle from CreatePlayer (0 = none),
+    /// signalled when a message is queued for this player.
+    pub event: usize,
 }
 
 pub struct GroupInfo {
@@ -41,6 +80,8 @@ pub struct Msg {
     pub from: u32,
     pub to: u32,
     pub flags: u32,
+    /// SendEx priority (B-08: CancelPriority ranges over this).
+    pub priority: u32,
     pub data: Vec<u8>,
 }
 
@@ -70,6 +111,9 @@ pub struct SessionInner {
     pub application_guid: Guid,
     pub max_players: u32,
     pub flags: u32,
+    /// B-03: player ID assigned by the host in JOIN_ACK for this
+    /// endpoint's first local CreatePlayer.
+    pub assigned_player_id: Option<u32>,
 }
 
 impl SessionInner {
@@ -89,6 +133,7 @@ impl SessionInner {
             application_guid: Guid::ZERO,
             max_players: 0,
             flags: 0,
+            assigned_player_id: None,
         }
     }
     fn reset(&mut self, state: SessionState) {
@@ -106,6 +151,7 @@ impl SessionInner {
         self.application_guid = Guid::ZERO;
         self.max_players = 0;
         self.flags = 0;
+        self.assigned_player_id = None;
     }
     fn alloc_id(&self) -> u32 {
         self.alloc_id_bounded(u32::MAX)
@@ -118,7 +164,18 @@ impl SessionInner {
     /// avoided only by that panic. Callers must treat 0 as
     /// allocation failure (all three do).
     fn alloc_id_bounded(&self, max_id: u32) -> u32 {
-        let mut id = 1u32;
+        // B-03: while Hosting and the host's own player (id 1) does
+        // not exist yet, id 1 is reserved for it — a JOIN arriving
+        // before the host's CreatePlayer must not take id 1 (joined
+        // clients hard-code the host as player 1 from the roster).
+        let mut id = if self.state == SessionState::Hosting
+            && !self.players.contains_key(&1)
+            && !self.groups.contains_key(&1)
+        {
+            2
+        } else {
+            1
+        };
         loop {
             if id > max_id {
                 return 0;
@@ -148,7 +205,7 @@ fn with_session<R>(f: impl FnOnce(&mut SessionInner) -> R) -> R {
     f(&mut guard)
 }
 
-/// Bounded C-string read (max 4096 bytes); lossy UTF-8.
+/// Bounded C-string read (max 4096 bytes), CP1252-decoded (B-14).
 /// # Safety: `ptr` must be null or point to a readable NUL-terminated string.
 pub(crate) unsafe fn read_cstr(ptr: *const u8) -> String {
     if ptr.is_null() {
@@ -162,7 +219,90 @@ pub(crate) unsafe fn read_cstr(ptr: *const u8) -> String {
         }
         bytes.push(b);
     }
-    String::from_utf8_lossy(&bytes).into_owned()
+    ansi_decode(&bytes)
+}
+
+/// B-02 delivery predicate: is any *local* player a recipient of a
+/// message to `to`? Broadcast (0) reaches local players other than
+/// the sender; a pending assigned ID (B-03, before CreatePlayer)
+/// also counts as local.
+fn is_local_recipient(s: &SessionInner, from: u32, to: u32) -> bool {
+    if to == 0 {
+        return s.players.iter().any(|(id, p)| p.local && *id != from)
+            || s.assigned_player_id.is_some_and(|a| a != from);
+    }
+    if s.assigned_player_id == Some(to) {
+        return true;
+    }
+    if s.players.get(&to).is_some_and(|p| p.local) {
+        return true;
+    }
+    s.groups.get(&to).is_some_and(|g| {
+        g.members
+            .iter()
+            .any(|m| s.players.get(m).is_some_and(|p| p.local))
+            || s.assigned_player_id.is_some_and(|a| g.members.contains(&a))
+    })
+}
+
+/// Local player IDs that should wake for a message to `to`.
+fn local_recipients(s: &SessionInner, from: u32, to: u32) -> Vec<u32> {
+    if to == 0 {
+        let mut v: Vec<u32> = s
+            .players
+            .iter()
+            .filter(|(id, p)| p.local && **id != from)
+            .map(|(id, _)| *id)
+            .collect();
+        if let Some(a) = s.assigned_player_id {
+            if a != from && !v.contains(&a) {
+                v.push(a);
+            }
+        }
+        return v;
+    }
+    if s.players.get(&to).is_some_and(|p| p.local) {
+        return vec![to];
+    }
+    if s.assigned_player_id == Some(to) {
+        return vec![to];
+    }
+    match s.groups.get(&to) {
+        Some(g) => g
+            .members
+            .iter()
+            .copied()
+            .filter(|m| {
+                s.players.get(m).is_some_and(|p| p.local) || s.assigned_player_id == Some(*m)
+            })
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+/// B-10: signal CreatePlayer event handles for queued deliveries.
+fn signal_player_events(ids: &[u32]) {
+    if ids.is_empty() {
+        return;
+    }
+    let handles: Vec<usize> = with_session(|s| {
+        ids.iter()
+            .filter_map(|id| s.players.get(id).map(|p| p.event))
+            .filter(|h| *h != 0)
+            .collect()
+    });
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetEvent(handle: *mut c_void) -> i32;
+        }
+        for h in handles {
+            unsafe { SetEvent(h as *mut c_void) };
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = handles;
 }
 
 unsafe fn name_from_dpname(ptr: *const DpName) -> String {
@@ -236,16 +376,21 @@ unsafe fn create_player_impl(
     _this: *mut c_void,
     out_id: *mut u32,
     name: *mut DpName,
-    _event: *mut c_void,
-    _data: *mut c_void,
-    _data_size: u32,
+    event: *mut c_void,
+    data: *mut c_void,
+    data_size: u32,
     flags: u32,
 ) -> u32 {
     if out_id.is_null() {
         return HResult::E_INVALIDARG.0;
     }
+    // B-10: lpData/hEvent were dropped. Copy the data (bounded by
+    // copy_in) and retain the event handle for signalling.
+    let Some(player_data) = copy_in(data, data_size) else {
+        return HResult::E_INVALIDARG.0;
+    };
     let player_name = unsafe { name_from_dpname(name) };
-    let account = player_name.as_bytes().to_vec();
+    let account = ansi_encode(&player_name);
     let wire_name = player_name.clone();
     let result = with_session(|s| {
         // EV-036: same seeding class as the EV-033 Send guard —
@@ -257,7 +402,23 @@ unsafe fn create_player_impl(
         if !can_add_player(s) {
             return Err(hresults::DPERR_CANTCREATEPLAYER.0);
         }
-        let id = s.alloc_id();
+        // B-03: host-reserved id 1 first on the host; otherwise the
+        // host-assigned JOIN_ACK id (never local allocation drift);
+        // otherwise lowest-free.
+        let id = if s.state == SessionState::Hosting
+            && !s.players.contains_key(&1)
+            && !s.groups.contains_key(&1)
+        {
+            1
+        } else if let Some(a) = s
+            .assigned_player_id
+            .filter(|a| !s.players.contains_key(a) && !s.groups.contains_key(a))
+        {
+            a
+        } else {
+            s.alloc_id()
+        };
+        s.assigned_player_id = None;
         if id == 0 {
             return Err(hresults::DPERR_CANTCREATEPLAYER.0);
         }
@@ -265,9 +426,11 @@ unsafe fn create_player_impl(
             id,
             PlayerInfo {
                 name: player_name,
-                data: Vec::new(),
+                data: player_data,
                 flags,
                 account,
+                local: true,
+                event: event as usize,
             },
         );
         Ok(id)
@@ -330,20 +493,37 @@ unsafe fn enum_players_impl(
     _guid: *const Guid,
     callback: *mut c_void,
     ctx: *mut c_void,
-    _flags: u32,
+    flags: u32,
 ) -> u32 {
     if callback.is_null() {
         return HResult::E_INVALIDARG.0;
     }
-    let snapshot: Vec<(u32, String)> = with_session(|s| {
+    // B-09: report DPPLAYERTYPE_PLAYER (1), stored flags OR'd with
+    // DPPLAYER_LOCAL for local players, and honour the
+    // DPENUMPLAYERS_LOCAL/REMOTE filter bits (both set or neither
+    // = all; SESSION/SERVERPLAYER/SPECTATOR/OWNER bits do not
+    // narrow the local/remote dimension).
+    let want_local = flags & DPENUMPLAYERS_LOCAL != 0;
+    let want_remote = flags & DPENUMPLAYERS_REMOTE != 0;
+    let snapshot: Vec<(u32, String, u32, u32)> = with_session(|s| {
         s.players
             .iter()
-            .map(|(id, p)| (*id, p.name.clone()))
+            .filter(|(_, p)| {
+                (want_local == want_remote) || (want_local && p.local) || (want_remote && !p.local)
+            })
+            .map(|(id, p)| {
+                (
+                    *id,
+                    p.name.clone(),
+                    DPPLAYERTYPE_PLAYER,
+                    p.flags | if p.local { DPPLAYER_LOCAL } else { 0 },
+                )
+            })
             .collect()
     });
     let cb: EnumPlayersCb = unsafe { std::mem::transmute_copy(&callback) };
-    for (id, pname) in snapshot {
-        let cname = std::ffi::CString::new(pname)
+    for (id, pname, ptype, pflags) in snapshot {
+        let cname = std::ffi::CString::new(ansi_encode(&pname))
             .unwrap_or_else(|_| std::ffi::CString::new("Player").unwrap());
         let dpname = DpName {
             dw_size: 16,
@@ -351,7 +531,7 @@ unsafe fn enum_players_impl(
             short_name: cname.as_ptr() as *mut u8,
             long_name: cname.as_ptr() as *mut u8,
         };
-        let cont = unsafe { cb(id, 0, &dpname, 0, ctx) };
+        let cont = unsafe { cb(id, ptype, &dpname, pflags, ctx) };
         if cont == 0 {
             break;
         }
@@ -376,39 +556,26 @@ unsafe fn get_player_name_impl(
     data: *mut c_void,
     size: *mut u32,
 ) -> u32 {
-    let Some(have) = (unsafe { read_u32(size) }) else {
+    if size.is_null() {
         return HResult::E_INVALIDARG.0;
-    };
+    }
     let found = with_session(|s| s.players.get(&id).map(|p| p.name.clone()));
     let Some(pname) = found else {
         return hresults::DPERR_INVALIDPLAYER.0;
     };
-    // EV-054: size counts both short and long names (see write_dpname).
-    let required = 16 + 2 * (pname.len() + 1);
-    if data.is_null() || (have as usize) < required {
-        unsafe { write_u32(size, required as u32) };
-        return hresults::DPERR_BUFFERTOOSMALL.0;
-    }
-    let base = data as *mut u8;
-    unsafe {
-        std::ptr::write_unaligned(base as *mut u32, 16);
-        std::ptr::write_unaligned(base.add(4) as *mut u32, 0);
-        std::ptr::write_unaligned(base.add(8) as *mut usize, base as usize + 16);
-        std::ptr::write_unaligned(
-            base.add(12) as *mut usize,
-            base as usize + 16 + pname.len() + 1,
-        );
-        std::ptr::copy_nonoverlapping(pname.as_ptr(), base.add(16), pname.len());
-        *base.add(16 + pname.len()) = 0;
-        let long_off = 16 + pname.len() + 1;
-        std::ptr::copy_nonoverlapping(pname.as_ptr(), base.add(long_off), pname.len());
-        *base.add(long_off + pname.len()) = 0;
-        write_u32(size, required as u32);
-    }
-    HResult::S_OK.0
+    // B-25: one shared writer (was a duplicate implementation with
+    // hard-coded 32-bit pointer offsets at 8/12).
+    unsafe { write_dpname(data, size, &pname) }
 }
 
-fn snapshot_desc(desc: *const DpSessionDesc2) -> (Guid, Guid, u32, String, String) {
+/// Snapshot a caller DPSESSIONDESC2. B-23: dwSize is validated
+/// before any field read (a v1-sized or truncated struct must not
+/// be over-read). Returns None on a bad size.
+fn snapshot_desc(desc: *const DpSessionDesc2) -> Option<(Guid, Guid, u32, u32, String, String)> {
+    let dw_size = unsafe { std::ptr::read_unaligned(desc as *const u32) };
+    if dw_size < 80 {
+        return None;
+    }
     let d = unsafe { &*desc };
     let name = if d.session_name.is_null() {
         String::new()
@@ -420,13 +587,57 @@ fn snapshot_desc(desc: *const DpSessionDesc2) -> (Guid, Guid, u32, String, Strin
     } else {
         unsafe { read_cstr(d.password as *const u8) }
     };
-    (
+    Some((
         d.guid_instance,
         d.guid_application,
         d.dw_max_players,
+        d.dw_flags,
         name,
         password,
-    )
+    ))
+}
+
+/// Session flags actually stored: the desc's DPSESSION_* flags,
+/// with PASSWORDREQUIRED derived from a set password (B-04).
+fn stored_session_flags(desc_flags: u32, password: &str) -> u32 {
+    if password.is_empty() {
+        desc_flags
+    } else {
+        desc_flags | DPSESSION_PASSWORDREQUIRED
+    }
+}
+
+fn put_u32(buf: &mut [u8], off: usize, v: u32) {
+    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+fn get_u32(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+/// Build an 80-byte DPSESSIONDESC2 + inline name blob at fixed
+/// 32-bit ABI offsets (B-25: correct on any host pointer width;
+/// the name pointer field holds this buffer's own address+80).
+fn build_desc_blob(
+    inst: &Guid,
+    app: &Guid,
+    flags: u32,
+    maxp: u32,
+    cur: u32,
+    name: &str,
+) -> Vec<u8> {
+    let nameb = ansi_encode(name);
+    let mut blob = vec![0u8; 80 + nameb.len() + 1];
+    put_u32(&mut blob, 0, 80);
+    put_u32(&mut blob, 4, flags);
+    blob[8..24].copy_from_slice(&win32_abi::guid_bytes(inst));
+    blob[24..40].copy_from_slice(&win32_abi::guid_bytes(app));
+    put_u32(&mut blob, 40, maxp);
+    put_u32(&mut blob, 44, cur);
+    blob[80..80 + nameb.len()].copy_from_slice(&nameb);
+    let name_addr = (blob.as_ptr() as usize + 80) as u32;
+    put_u32(&mut blob, 48, name_addr);
+    blob
 }
 
 pub unsafe extern "system" fn set_session_desc(
@@ -439,18 +650,30 @@ pub unsafe extern "system" fn set_session_desc(
     catch_ffi(|| unsafe { set_session_desc_impl(_this, desc, flags) })
 }
 
-unsafe fn set_session_desc_impl(_this: *mut c_void, desc: *mut c_void, flags: u32) -> u32 {
+unsafe fn set_session_desc_impl(_this: *mut c_void, desc: *mut c_void, _flags: u32) -> u32 {
     if desc.is_null() {
         return HResult::E_INVALIDARG.0;
     }
-    let (inst, app, maxp, pname, password) = snapshot_desc(desc as *const DpSessionDesc2);
+    let Some((inst, app, maxp, dflags, pname, password)) =
+        snapshot_desc(desc as *const DpSessionDesc2)
+    else {
+        return hresults::DPERR_INVALIDPARAMS.0;
+    };
+    // B-23: only the host may rewrite the session description; a
+    // joined client's desc is authoritative from the host.
+    if with_session(|s| s.state == SessionState::Joined) {
+        return hresults::DPERR_ACCESSDENIED.0;
+    }
+    let sflags = stored_session_flags(dflags, &password);
     with_session(|s| {
         s.session_guid = inst;
         s.application_guid = app;
         s.max_players = maxp;
         s.session_name = pname;
         s.password = password;
-        s.flags = flags;
+        // B-04: store the desc's DPSESSION_* flags, not the
+        // method's (reserved) flags argument.
+        s.flags = sflags;
     });
     HResult::S_OK.0
 }
@@ -479,37 +702,21 @@ unsafe fn get_session_desc_impl(_this: *mut c_void, data: *mut c_void, size: *mu
             s.session_name.clone(),
         )
     });
-    let required = 80 + sname.len() + 1;
-    if data.is_null() || (have as usize) < required {
-        unsafe { write_u32(size, required as u32) };
+    let blob = build_desc_blob(&inst, &app, flags, maxp, cur, &sname);
+    let required = blob.len() as u32;
+    if data.is_null() || (have as usize) < blob.len() {
+        unsafe { write_u32(size, required) };
         return hresults::DPERR_BUFFERTOOSMALL.0;
     }
-    let base = data as *mut u8;
-    let desc = DpSessionDesc2 {
-        dw_size: 80,
-        dw_flags: flags,
-        guid_instance: inst,
-        guid_application: app,
-        dw_max_players: maxp,
-        dw_current_players: cur,
-        session_name: unsafe { base.add(80) },
-        password: std::ptr::null_mut(),
-        dw_reserved1: 0,
-        dw_reserved2: 0,
-        dw_user1: 0,
-        dw_user2: 0,
-        dw_user3: 0,
-        dw_user4: 0,
-    };
     unsafe {
-        std::ptr::copy_nonoverlapping(
-            &desc as *const DpSessionDesc2 as *const u8,
-            base,
-            core::mem::size_of::<DpSessionDesc2>(),
+        std::ptr::copy_nonoverlapping(blob.as_ptr(), data as *mut u8, blob.len());
+        // The name pointer field must reference the caller's buffer.
+        put_u32(
+            std::slice::from_raw_parts_mut(data as *mut u8, blob.len()),
+            48,
+            (data as usize + 80) as u32,
         );
-        std::ptr::copy_nonoverlapping(sname.as_ptr(), base.add(80), sname.len());
-        *base.add(80 + sname.len()) = 0;
-        write_u32(size, required as u32);
+        write_u32(size, required);
     }
     HResult::S_OK.0
 }
@@ -526,11 +733,21 @@ unsafe fn open_impl(_this: *mut c_void, desc: *mut c_void, flags: u32) -> u32 {
     }
     const DPOPEN_JOIN: u32 = 0x0000_0001;
     const DPOPEN_CREATE: u32 = 0x0000_0002;
-    if flags & (DPOPEN_JOIN | DPOPEN_CREATE) == 0 {
+    let join_bit = flags & DPOPEN_JOIN != 0;
+    let create_bit = flags & DPOPEN_CREATE != 0;
+    // B-04: exactly one of JOIN/CREATE (JOIN|CREATE silently meant
+    // CREATE before). DPOPEN_RETURNSTATUS (0x80) is accepted and
+    // treated as a synchronous open (documented Beta simplification).
+    if join_bit == create_bit {
         return HResult::E_INVALIDARG.0;
     }
-    let (inst, app, maxp, pname, password) = snapshot_desc(desc as *const DpSessionDesc2);
-    let is_create = flags & DPOPEN_CREATE != 0;
+    let Some((inst, app, maxp, dflags, pname, password)) =
+        snapshot_desc(desc as *const DpSessionDesc2)
+    else {
+        return hresults::DPERR_INVALIDPARAMS.0;
+    };
+    let is_create = create_bit;
+    let sflags = stored_session_flags(dflags, &password);
     let already = with_session(|s| {
         if s.state == SessionState::Hosting || s.state == SessionState::Joined {
             return true;
@@ -538,7 +755,8 @@ unsafe fn open_impl(_this: *mut c_void, desc: *mut c_void, flags: u32) -> u32 {
         s.session_guid = inst;
         s.application_guid = app;
         s.max_players = maxp;
-        s.flags = flags;
+        // B-04: DPSESSION_* flags from the desc, not DPOPEN_*.
+        s.flags = sflags;
         s.session_name = pname.clone();
         s.password = password.clone();
         if is_create {
@@ -554,10 +772,12 @@ unsafe fn open_impl(_this: *mut c_void, desc: *mut c_void, flags: u32) -> u32 {
                 s.players.insert(
                     1,
                     PlayerInfo {
-                        account: host_name.as_bytes().to_vec(),
+                        account: ansi_encode(&host_name),
                         name: host_name,
                         data: Vec::new(),
                         flags: 0,
+                        local: false,
+                        event: 0,
                     },
                 );
             }
@@ -565,22 +785,34 @@ unsafe fn open_impl(_this: *mut c_void, desc: *mut c_void, flags: u32) -> u32 {
         false
     });
     if already {
-        hresults::DPERR_ALREADYINITIALIZED.0
-    } else {
-        let ok = if is_create {
-            super::transport::start_host()
-        } else {
-            super::transport::set_join_password(password.as_bytes());
-            super::transport::join_host()
-        };
-        if ok {
+        return hresults::DPERR_ALREADYINITIALIZED.0;
+    }
+    if is_create {
+        if super::transport::start_host() {
             HResult::S_OK.0
         } else {
-            // EV-040: transport refused/failed (no host ACK, bind
-            // failure). Previously ignored: S_OK with a phantom
-            // Joined/Hosting state and host player. Roll back.
             with_session(|s| s.reset(SessionState::Idle));
+            super::transport::reset_transport_state();
             hresults::DPERR_CONNECTIONLOST.0
+        }
+    } else {
+        super::transport::set_join_password(&ansi_encode(&password));
+        match super::transport::join_host(&inst) {
+            super::transport::JoinOutcome::Joined => HResult::S_OK.0,
+            outcome => {
+                // EV-040/B-16: roll back session AND transport
+                // state (socket/host/password leaked before).
+                with_session(|s| s.reset(SessionState::Idle));
+                super::transport::reset_transport_state();
+                match outcome {
+                    super::transport::JoinOutcome::WrongPassword => {
+                        hresults::DPERR_INVALIDPASSWORD.0
+                    }
+                    super::transport::JoinOutcome::NoNewPlayers => hresults::DPERR_NONEWPLAYERS.0,
+                    super::transport::JoinOutcome::NoSessions => hresults::DPERR_NOSESSIONS.0,
+                    _ => hresults::DPERR_CONNECTIONLOST.0,
+                }
+            }
         }
     }
 }
@@ -707,7 +939,15 @@ unsafe fn write_dpname(data: *mut c_void, size: *mut u32, pname: &str) -> u32 {
     // EV-054 (oracle differential): required size counts BOTH the
     // short and long name strings ("Tester" -> 30, "Alpha" -> 28
     // on Microsoft's runtime); both are written.
-    let required = 16 + 2 * (pname.len() + 1);
+    // B-14/B-25: names are CP1252 bytes; pointer offsets derive
+    // from the target pointer width (8/12 + data at 16 on the
+    // 32-bit ABI; 8/16 + data at 24 on 64-bit hosts).
+    let nameb = ansi_encode(pname);
+    let ptr_w = core::mem::size_of::<usize>();
+    let short_ptr_off = 8usize;
+    let long_ptr_off = 8 + ptr_w;
+    let data_off = long_ptr_off + ptr_w;
+    let required = data_off + 2 * (nameb.len() + 1);
     let have = unsafe { read_u32(size) }.unwrap_or(0);
     if data.is_null() || (have as usize) < required {
         unsafe { write_u32(size, required as u32) };
@@ -715,18 +955,21 @@ unsafe fn write_dpname(data: *mut c_void, size: *mut u32, pname: &str) -> u32 {
     }
     let base = data as *mut u8;
     unsafe {
-        std::ptr::write_unaligned(base as *mut u32, 16);
+        std::ptr::write_unaligned(base as *mut u32, data_off as u32);
         std::ptr::write_unaligned(base.add(4) as *mut u32, 0);
-        std::ptr::write_unaligned(base.add(8) as *mut usize, base as usize + 16);
         std::ptr::write_unaligned(
-            base.add(12) as *mut usize,
-            base as usize + 16 + pname.len() + 1,
+            base.add(short_ptr_off) as *mut usize,
+            base as usize + data_off,
         );
-        std::ptr::copy_nonoverlapping(pname.as_ptr(), base.add(16), pname.len());
-        *base.add(16 + pname.len()) = 0;
-        let long_off = 16 + pname.len() + 1;
-        std::ptr::copy_nonoverlapping(pname.as_ptr(), base.add(long_off), pname.len());
-        *base.add(long_off + pname.len()) = 0;
+        std::ptr::write_unaligned(
+            base.add(long_ptr_off) as *mut usize,
+            base as usize + data_off + nameb.len() + 1,
+        );
+        std::ptr::copy_nonoverlapping(nameb.as_ptr(), base.add(data_off), nameb.len());
+        *base.add(data_off + nameb.len()) = 0;
+        let long_off = data_off + nameb.len() + 1;
+        std::ptr::copy_nonoverlapping(nameb.as_ptr(), base.add(long_off), nameb.len());
+        *base.add(long_off + nameb.len()) = 0;
         write_u32(size, required as u32);
     }
     HResult::S_OK.0
@@ -754,6 +997,7 @@ unsafe fn set_player_data_impl(
     let Some(bytes) = copy_in(data, size) else {
         return HResult::E_INVALIDARG.0;
     };
+    let wire = bytes.clone();
     let ok = with_session(|s| match s.players.get_mut(&id) {
         Some(p) => {
             p.data = bytes;
@@ -762,6 +1006,9 @@ unsafe fn set_player_data_impl(
         None => false,
     });
     if ok {
+        // B-05: replicate local player-data changes (host applies
+        // + relays; joined endpoints send to the host).
+        super::transport::replicate(super::transport::encode_player_data(id, &wire));
         HResult::S_OK.0
     } else {
         hresults::DPERR_INVALIDPLAYER.0
@@ -810,6 +1057,7 @@ pub unsafe extern "system" fn set_player_name(
 
 unsafe fn set_player_name_impl(_this: *mut c_void, id: u32, name: *mut DpName, _flags: u32) -> u32 {
     let pname = unsafe { name_from_dpname(name) };
+    let wire = pname.clone();
     let ok = with_session(|s| match s.players.get_mut(&id) {
         Some(p) => {
             p.name = pname;
@@ -818,6 +1066,9 @@ unsafe fn set_player_name_impl(_this: *mut c_void, id: u32, name: *mut DpName, _
         None => false,
     });
     if ok {
+        // B-05: renames replicate (CreatePlayer already announced;
+        // SetPlayerName previously never left this endpoint).
+        super::transport::announce_name(id, &wire);
         HResult::S_OK.0
     } else {
         hresults::DPERR_INVALIDPLAYER.0
@@ -826,9 +1077,14 @@ unsafe fn set_player_name_impl(_this: *mut c_void, id: u32, name: *mut DpName, _
 
 // ------------------------------------------------- Phase 10 slice 2: groups
 
-fn create_group_impl(parent: u32, gname: String, bytes: Vec<u8>) -> u32 {
+fn create_group_impl(parent: u32, gname: String, bytes: Vec<u8>, owner: u32, flags: u32) -> u32 {
     with_session(|s| {
         let id = s.alloc_id();
+        // B-22: never store a group under the exhaustion sentinel
+        // 0 (callers check the return; the entry previously stayed).
+        if id == 0 {
+            return 0;
+        }
         s.groups.insert(
             id,
             GroupInfo {
@@ -836,13 +1092,45 @@ fn create_group_impl(parent: u32, gname: String, bytes: Vec<u8>) -> u32 {
                 data: bytes,
                 parent,
                 members: std::collections::BTreeSet::new(),
-                owner: 1,
-                flags: 0,
+                owner,
+                flags,
                 connection: connection_blob(&guids::DPSPGUID_TCPIP),
             },
         );
         id
     })
+}
+
+/// Lowest local player id (group owner default, B-22) or 1.
+fn default_group_owner() -> u32 {
+    with_session(|s| {
+        s.players
+            .iter()
+            .find(|(_, p)| p.local)
+            .map(|(id, _)| *id)
+            .unwrap_or(1)
+    })
+}
+
+/// B-05: fan a freshly created group out to peers (host) or the
+/// host (joined client).
+fn replicate_group_add(id: u32) {
+    let snap = with_session(|s| {
+        s.groups.get(&id).map(|g| {
+            (
+                g.parent,
+                g.owner,
+                g.flags,
+                ansi_encode(&g.name),
+                g.data.clone(),
+            )
+        })
+    });
+    if let Some((parent, owner, flags, name, data)) = snap {
+        super::transport::replicate(super::transport::encode_group_add(
+            id, parent, owner, flags, &name, &data,
+        ));
+    }
 }
 
 pub unsafe extern "system" fn create_group(
@@ -877,10 +1165,11 @@ unsafe fn create_group_entry_impl(
         return HResult::E_INVALIDARG.0;
     };
     let gname = unsafe { name_from_dpname(name) };
-    let id = create_group_impl(0, gname, bytes);
+    let id = create_group_impl(0, gname, bytes, default_group_owner(), _flags);
     if id == 0 {
         return hresults::DPERR_CANTCREATEGROUP.0;
     }
+    replicate_group_add(id);
     unsafe { write_u32(out_id, id) };
     HResult::S_OK.0
 }
@@ -925,7 +1214,11 @@ unsafe fn create_group_in_group_impl(
         return HResult::E_INVALIDARG.0;
     };
     let gname = unsafe { name_from_dpname(name) };
-    let id = create_group_impl(parent, gname, bytes);
+    let id = create_group_impl(parent, gname, bytes, default_group_owner(), _flags);
+    if id == 0 {
+        return hresults::DPERR_CANTCREATEGROUP.0;
+    }
+    replicate_group_add(id);
     unsafe { write_u32(out_id, id) };
     HResult::S_OK.0
 }
@@ -955,6 +1248,7 @@ unsafe fn destroy_group_impl(_this: *mut c_void, id: u32) -> u32 {
         true
     });
     if removed {
+        super::transport::replicate(super::transport::encode_group_del(id));
         HResult::S_OK.0
     } else {
         hresults::DPERR_INVALIDGROUP.0
@@ -972,7 +1266,7 @@ pub unsafe extern "system" fn add_player_to_group(
 }
 
 unsafe fn add_player_to_group_impl(_this: *mut c_void, group: u32, player: u32) -> u32 {
-    with_session(|s| {
+    let hr = with_session(|s| {
         if !s.groups.contains_key(&group) {
             return hresults::DPERR_INVALIDGROUP.0;
         }
@@ -981,7 +1275,11 @@ unsafe fn add_player_to_group_impl(_this: *mut c_void, group: u32, player: u32) 
         }
         s.groups.get_mut(&group).unwrap().members.insert(player);
         HResult::S_OK.0
-    })
+    });
+    if hr == HResult::S_OK.0 {
+        super::transport::replicate(super::transport::encode_group_member(group, player, true));
+    }
+    hr
 }
 
 pub unsafe extern "system" fn delete_player_from_group(
@@ -995,7 +1293,7 @@ pub unsafe extern "system" fn delete_player_from_group(
 }
 
 unsafe fn delete_player_from_group_impl(_this: *mut c_void, group: u32, player: u32) -> u32 {
-    with_session(|s| {
+    let hr = with_session(|s| {
         if !s.groups.contains_key(&group) {
             return hresults::DPERR_INVALIDGROUP.0;
         }
@@ -1004,33 +1302,63 @@ unsafe fn delete_player_from_group_impl(_this: *mut c_void, group: u32, player: 
         }
         s.groups.get_mut(&group).unwrap().members.remove(&player);
         HResult::S_OK.0
-    })
+    });
+    if hr == HResult::S_OK.0 {
+        super::transport::replicate(super::transport::encode_group_member(group, player, false));
+    }
+    hr
 }
 
 fn invoke_name_callbacks(
     callback: *mut c_void,
     ctx: *mut c_void,
-    snapshot: Vec<(u32, String)>,
+    snapshot: Vec<(u32, String, u32, u32)>,
 ) -> u32 {
     if callback.is_null() {
         return HResult::E_INVALIDARG.0;
     }
     let cb: EnumPlayersCb = unsafe { std::mem::transmute_copy(&callback) };
-    for (id, gname) in snapshot {
-        let cname =
-            std::ffi::CString::new(gname).unwrap_or_else(|_| std::ffi::CString::new("").unwrap());
+    for (id, gname, ptype, pflags) in snapshot {
+        let cname = std::ffi::CString::new(ansi_encode(&gname))
+            .unwrap_or_else(|_| std::ffi::CString::new("").unwrap());
         let dpname = DpName {
             dw_size: 16,
             dw_flags: 0,
             short_name: cname.as_ptr() as *mut u8,
             long_name: cname.as_ptr() as *mut u8,
         };
-        let cont = unsafe { cb(id, 0, &dpname, 0, ctx) };
+        let cont = unsafe { cb(id, ptype, &dpname, pflags, ctx) };
         if cont == 0 {
             break;
         }
     }
     HResult::S_OK.0
+}
+
+/// B-09 group snapshot row: (id, name, DPPLAYERTYPE_GROUP, flags)
+/// with DPGROUP_LOCAL set when the group has a local member.
+fn group_snapshot_row(s: &SessionInner, id: u32, g: &GroupInfo) -> (u32, String, u32, u32) {
+    let has_local = g
+        .members
+        .iter()
+        .any(|m| s.players.get(m).is_some_and(|p| p.local))
+        || s.assigned_player_id.is_some_and(|a| g.members.contains(&a));
+    (
+        id,
+        g.name.clone(),
+        DPPLAYERTYPE_GROUP,
+        g.flags | if has_local { DPPLAYER_LOCAL } else { 0 },
+    )
+}
+
+/// B-09 player snapshot row for group-member enumeration.
+fn player_snapshot_row(id: u32, p: &PlayerInfo) -> (u32, String, u32, u32) {
+    (
+        id,
+        p.name.clone(),
+        DPPLAYERTYPE_PLAYER,
+        p.flags | if p.local { DPPLAYER_LOCAL } else { 0 },
+    )
 }
 
 pub unsafe extern "system" fn enum_groups(
@@ -1052,10 +1380,10 @@ unsafe fn enum_groups_impl(
     ctx: *mut c_void,
     _flags: u32,
 ) -> u32 {
-    let snapshot: Vec<(u32, String)> = with_session(|s| {
+    let snapshot: Vec<(u32, String, u32, u32)> = with_session(|s| {
         s.groups
             .iter()
-            .map(|(id, g)| (*id, g.name.clone()))
+            .map(|(id, g)| group_snapshot_row(s, *id, g))
             .collect()
     });
     invoke_name_callbacks(callback, ctx, snapshot)
@@ -1087,7 +1415,7 @@ unsafe fn enum_group_players_impl(
         Some(
             g.members
                 .iter()
-                .filter_map(|pid| s.players.get(pid).map(|p| (*pid, p.name.clone())))
+                .filter_map(|pid| s.players.get(pid).map(|p| player_snapshot_row(*pid, p)))
                 .collect::<Vec<_>>(),
         )
     });
@@ -1137,6 +1465,7 @@ pub unsafe extern "system" fn set_group_name(
 
 unsafe fn set_group_name_impl(_this: *mut c_void, id: u32, name: *mut DpName, _flags: u32) -> u32 {
     let gname = unsafe { name_from_dpname(name) };
+    let wire = ansi_encode(&gname);
     let ok = with_session(|s| match s.groups.get_mut(&id) {
         Some(g) => {
             g.name = gname;
@@ -1145,6 +1474,7 @@ unsafe fn set_group_name_impl(_this: *mut c_void, id: u32, name: *mut DpName, _f
         None => false,
     });
     if ok {
+        super::transport::replicate(super::transport::encode_group_name(id, &wire));
         HResult::S_OK.0
     } else {
         hresults::DPERR_INVALIDGROUP.0
@@ -1173,6 +1503,7 @@ unsafe fn set_group_data_impl(
     let Some(bytes) = copy_in(data, size) else {
         return HResult::E_INVALIDARG.0;
     };
+    let wire = bytes.clone();
     let ok = with_session(|s| match s.groups.get_mut(&id) {
         Some(g) => {
             g.data = bytes;
@@ -1181,6 +1512,7 @@ unsafe fn set_group_data_impl(
         None => false,
     });
     if ok {
+        super::transport::replicate(super::transport::encode_group_data(id, &wire));
         HResult::S_OK.0
     } else {
         hresults::DPERR_INVALIDGROUP.0
@@ -1219,64 +1551,87 @@ unsafe fn get_group_data_impl(
 // ---------------------------------------------- Phase 10 slice 2: messaging
 
 fn send_impl(from: u32, to: u32, flags: u32, data: *mut c_void, size: u32) -> u32 {
-    send_impl_id(from, to, flags, data, size).0
+    send_impl_id(from, to, flags, data, size, 0).0
 }
 
-fn send_impl_id(from: u32, to: u32, flags: u32, data: *mut c_void, size: u32) -> (u32, u32) {
+fn send_impl_id(
+    from: u32,
+    to: u32,
+    flags: u32,
+    data: *mut c_void,
+    size: u32,
+    priority: u32,
+) -> (u32, u32) {
     let Some(bytes) = copy_in(data, size) else {
         return (HResult::E_INVALIDARG.0, 0);
     };
-    // Local loopback model: one shared inbound queue per endpoint object.
-    // Recipient 0 = DPID_ALLPLAYERS. Unknown non-zero recipients are
-    // still queued (single-process model) — documented simplification;
-    // per-endpoint routing arrives with Phase 11 transport.
     let route_bytes = bytes.clone();
     // EV-046: checked before the session lock (transport lock must
     // never be taken while holding it — host_loop takes transport
     // then session in scoped blocks).
     let transport_active = super::transport::transport_active();
-    let queued = with_session(|s| {
-        // Hunt 2026-12-12 (EV-033): the EV-030 state guard covered only
-        // remote enqueue paths. A local Send in Idle/Closed queued a
-        // message that survived into the next session (Open does not
-        // clear the queue). Require an active session like the remote
-        // paths do; DPERR_UNINITIALIZED is the not-opened contract.
+    // B-02/B-18: validate sender/recipient, queue locally only when
+    // a local player is the recipient, and expand group recipients
+    // to member routes. The message ID is assigned for every
+    // accepted send (SendEx completion tracking), queued or not.
+    let queued = with_session(|s| -> Result<(u32, Vec<u32>, Vec<u32>, bool), u32> {
+        // Hunt 2026-12-12 (EV-033): require an active session.
         if s.state != SessionState::Hosting && s.state != SessionState::Joined {
             return Err(hresults::DPERR_UNINITIALIZED.0);
         }
-        // EV-046: over the DPX1 datagram cap the message would be
-        // queued locally but silently dropped by route_outbound.
-        // Fail loudly instead of reporting false success. (Loopback-
-        // only sends with no transport socket still deliver locally.)
+        // EV-046: over the DPX1 datagram cap with transport active.
         if transport_active && bytes.len() > super::transport::MAX_REMOTE_DATA {
             return Err(hresults::DPERR_SENDTOOBIG.0);
         }
-        // EV-055: bound queue growth (see MAX_QUEUE_*). Fail loud
-        // locally instead of queuing unboundedly.
-        if s.queue.len() >= MAX_QUEUE_MSGS || s.queued_bytes + bytes.len() > MAX_QUEUE_BYTES {
-            return Err(hresults::DPERR_QUEUEFULL.0);
+        // B-18: sender must be a local player; recipient must be
+        // ALLPLAYERS, a known player, or a known group.
+        if !s.players.get(&from).is_some_and(|p| p.local) {
+            return Err(hresults::DPERR_INVALIDPLAYER.0);
+        }
+        if to != 0 && !s.players.contains_key(&to) && !s.groups.contains_key(&to) {
+            return Err(hresults::DPERR_INVALIDPLAYER.0);
         }
         let id = s.next_msg_id;
         s.next_msg_id = s.next_msg_id.wrapping_add(1);
         if s.next_msg_id == 0 {
             s.next_msg_id = 1;
         }
-        let n = bytes.len();
-        s.queue.push_back(Msg {
-            id,
-            from,
-            to,
-            flags,
-            data: bytes,
-        });
-        s.queued_bytes += n;
-        Ok(id)
+        let mut signal_ids = Vec::new();
+        if is_local_recipient(s, from, to) {
+            // EV-055: bound queue growth (see MAX_QUEUE_*).
+            if s.queue.len() >= MAX_QUEUE_MSGS || s.queued_bytes + bytes.len() > MAX_QUEUE_BYTES {
+                return Err(hresults::DPERR_QUEUEFULL.0);
+            }
+            signal_ids = local_recipients(s, from, to);
+            let n = bytes.len();
+            s.queue.push_back(Msg {
+                id,
+                from,
+                to,
+                flags,
+                priority,
+                data: bytes,
+            });
+            s.queued_bytes += n;
+        }
+        let (group_members, is_group) = match s.groups.get(&to) {
+            Some(g) => (g.members.iter().copied().collect(), true),
+            None => (Vec::new(), false),
+        };
+        Ok((id, signal_ids, group_members, is_group))
     });
-    let id = match queued {
-        Ok(id) => id,
+    let (id, signal_ids, group_members, is_group) = match queued {
+        Ok(v) => v,
         Err(code) => return (code, 0),
     };
-    super::transport::route_outbound(from, to, flags, &route_bytes);
+    signal_player_events(&signal_ids);
+    if is_group {
+        for member in &group_members {
+            super::transport::route_outbound(from, *member, flags, &route_bytes);
+        }
+    } else {
+        super::transport::route_outbound(from, to, flags, &route_bytes);
+    }
     (HResult::S_OK.0, id)
 }
 
@@ -1347,9 +1702,9 @@ unsafe fn send_ex_impl(
     _reserved_ptr: *mut c_void,
     _reserved_size: *mut u32,
 ) -> u32 {
-    // Priority/recipient filtering are transport concerns (Phase 11);
-    // local semantics reuse Send. Last param receives the message ID.
-    let (hr, id) = send_impl_id(from, to, flags, data, size);
+    // B-08: priority is recorded on the queued message (SendEx
+    // priority semantics); CancelPriority ranges over it.
+    let (hr, id) = send_impl_id(from, to, flags, data, size, _priority);
     if hr == HResult::S_OK.0 {
         unsafe { write_u32(_reserved_size, id) };
     }
@@ -1371,9 +1726,20 @@ unsafe fn get_message_count_impl(_this: *mut c_void, id: u32, out_count: *mut u3
         return HResult::E_INVALIDARG.0;
     }
     super::transport::poll_inbound();
+    // B-02: count only messages actually addressed to `id`
+    // (direct, broadcast, or via a group containing `id`).
     let count = with_session(|s| {
         if s.players.contains_key(&id) {
-            Some(s.queue.len() as u32)
+            Some(
+                s.queue
+                    .iter()
+                    .filter(|m| {
+                        m.to == id
+                            || m.to == 0
+                            || s.groups.get(&m.to).is_some_and(|g| g.members.contains(&id))
+                    })
+                    .count() as u32,
+            )
         } else {
             None
         }
@@ -1400,6 +1766,80 @@ pub unsafe extern "system" fn receive(
     catch_ffi(|| unsafe { receive_impl(_this, out_from, out_to, flags, data, size) })
 }
 
+/// Rewrite DPMSG_*/DPCHAT pointer fields in a freshly copied
+/// system/chat message to point into the caller's receive buffer
+/// (B-05/B-21). Only for from==DPID_SYSMSG messages; 32-bit ABI
+/// pointer fields (the shipped DLL target). On 64-bit hosts the
+/// layout stays as built (offsets still valid, pointers stale) —
+/// host tests assert trailing bytes, not pointer values.
+fn fixup_message_pointers(base: *mut u8, len: usize) {
+    #[cfg(target_pointer_width = "32")]
+    {
+        if len < 4 || base.is_null() {
+            return;
+        }
+        let buf = unsafe { std::slice::from_raw_parts_mut(base, len) };
+        let dwtype = get_u32(buf, 0);
+        let b = base as usize;
+        let put = |buf: &mut [u8], off: usize, v: u32| {
+            if off + 4 <= buf.len() {
+                put_u32(buf, off, v);
+            }
+        };
+        let strlen_at = |buf: &[u8], off: usize| -> usize {
+            buf[off..].iter().position(|&c| c == 0).unwrap_or(0)
+        };
+        match dwtype {
+            x if x == DPSYS_CREATEPLAYERORGROUP && len >= 48 => {
+                let dlen = get_u32(buf, 20) as usize;
+                let short_off = 48 + dlen;
+                put(buf, 16, (b + 48) as u32); // lpData
+                if short_off < len {
+                    put(buf, 32, (b + short_off) as u32); // dpnName.lpszShortName
+                    let long_off = short_off + strlen_at(buf, short_off) + 1;
+                    if long_off < len {
+                        put(buf, 36, (b + long_off) as u32);
+                    }
+                }
+            }
+            x if x == DPSYS_DESTROYPLAYERORGROUP && len >= 52 => {
+                let llen = get_u32(buf, 16) as usize;
+                let rlen = get_u32(buf, 24) as usize;
+                let remote_off = 52 + llen;
+                put(buf, 12, (b + 52) as u32); // lpLocalData
+                put(buf, 20, (b + remote_off) as u32); // lpRemoteData
+                let name_off = remote_off + rlen;
+                if name_off < len {
+                    put(buf, 36, (b + name_off) as u32);
+                    let long_off = name_off + strlen_at(buf, name_off) + 1;
+                    if long_off < len {
+                        put(buf, 40, (b + long_off) as u32);
+                    }
+                }
+            }
+            x if x == DPSYS_SETPLAYERORGROUPDATA && len >= 20 => {
+                put(buf, 12, (b + 20) as u32); // lpData
+            }
+            x if x == DPSYS_SETPLAYERORGROUPNAME && len >= 28 => {
+                put(buf, 20, (b + 28) as u32); // dpnName short
+                let long_off = 28 + strlen_at(buf, 28) + 1;
+                if long_off < len {
+                    put(buf, 24, (b + long_off) as u32);
+                }
+            }
+            x if x == DPSYS_CHAT && len >= 36 => {
+                put(buf, 20, (b + 24) as u32); // lpChat
+                put(buf, 32, (b + 36) as u32); // DPCHAT.lpszMessage
+            }
+            _ => {}
+        }
+    }
+    #[cfg(not(target_pointer_width = "32"))]
+    {
+        let _ = (base, len);
+    }
+}
+
 unsafe fn receive_impl(
     _this: *mut c_void,
     out_from: *mut u32,
@@ -1412,12 +1852,18 @@ unsafe fn receive_impl(
         return HResult::E_INVALIDARG.0;
     }
     super::transport::poll_inbound();
-    // DPRECEIVE_FROMPLAYER (0x04, dplay.h): *out_from on input selects
-    // the sender; DPRECEIVE_PEEK (0x08): fetch without popping.
-    // DPRECEIVE_TOPLAYER (0x02) is a no-op here (single-layer queue).
-    // (Reference bug 2.7 in bug_report.md: flags were ignored.)
-    let desired_from = if flags & 0x04 != 0 {
+    // DPRECEIVE_FROMPLAYER (0x04): *out_from on input selects the
+    // sender. DPRECEIVE_TOPLAYER (0x02): *out_to on input selects
+    // the recipient player (broadcast/group messages for that
+    // player also match). DPRECEIVE_PEEK (0x08): no pop.
+    // (Reference bug 2.7: flags were ignored; B-02: TOPLAYER too.)
+    let desired_from = if flags & DPRECEIVE_FROMPLAYER != 0 {
         unsafe { read_u32(out_from) }.unwrap_or(0)
+    } else {
+        0
+    };
+    let desired_to = if flags & DPRECEIVE_TOPLAYER != 0 {
+        unsafe { read_u32(out_to) }.unwrap_or(0)
     } else {
         0
     };
@@ -1431,11 +1877,16 @@ unsafe fn receive_impl(
         Ready { from: u32, to: u32, bytes: Vec<u8> },
     }
     let step = with_session(|s| {
-        let Some(pos) = s
-            .queue
-            .iter()
-            .position(|m| desired_from == 0 || m.from == desired_from)
-        else {
+        let Some(pos) = s.queue.iter().position(|m| {
+            (desired_from == 0 || m.from == desired_from)
+                && (flags & DPRECEIVE_TOPLAYER == 0
+                    || desired_to == 0
+                    || m.to == desired_to
+                    || m.to == 0
+                    || s.groups
+                        .get(&m.to)
+                        .is_some_and(|g| g.members.contains(&desired_to)))
+        }) else {
             return Step::Empty;
         };
         let required = s.queue[pos].data.len() as u32;
@@ -1478,6 +1929,11 @@ unsafe fn receive_impl(
                 unsafe {
                     std::ptr::copy_nonoverlapping(bytes.as_ptr(), data as *mut u8, bytes.len());
                 }
+                // B-05/B-21: system/chat pointers must reference the
+                // caller's buffer, not our queued allocation.
+                if from == DPID_SYSMSG {
+                    fixup_message_pointers(data as *mut u8, bytes.len());
+                }
             }
             unsafe {
                 write_u32(out_from, from);
@@ -1513,40 +1969,102 @@ unsafe fn enum_sessions_impl(
     timeout: u32,
     callback: *mut c_void,
     ctx: *mut c_void,
-    _flags: u32,
+    flags: u32,
 ) -> u32 {
     if callback.is_null() {
         return HResult::E_INVALIDARG.0;
     }
+    // B-23: a template smaller than DPSESSIONDESC2 is invalid
+    // (validated before any field beyond dwSize is read).
+    let (t_inst, t_app) = if template.is_null() {
+        (Guid::ZERO, Guid::ZERO)
+    } else {
+        let dw_size = unsafe { std::ptr::read_unaligned(template as *const u32) };
+        if dw_size < 80 {
+            return hresults::DPERR_INVALIDPARAMS.0;
+        }
+        let t = unsafe { &*(template as *const DpSessionDesc2) };
+        (t.guid_instance, t.guid_application)
+    };
+    let cb: EnumSessionsCb = unsafe { std::mem::transmute_copy(&callback) };
+    let send_timedout = |cb: EnumSessionsCb, timeout: u32, ctx: *mut c_void| unsafe {
+        let mut tv = timeout;
+        cb(std::ptr::null(), &mut tv, DPESC_TIMEDOUT, ctx)
+    };
+    // B-11: STOPASYNC ends an async enumeration immediately.
+    if flags & DPENUMSESSIONS_STOPASYNC != 0 {
+        send_timedout(cb, timeout, ctx);
+        return HResult::S_OK.0;
+    }
     let local_active =
         with_session(|s| s.state == SessionState::Hosting || s.state == SessionState::Joined);
     if !local_active {
-        // Remote discovery (Phase 11): broadcast DISCOVER, invoke the
-        // callback per ANNOUNCE responder, remember first as join target.
-        let app_filter = if template.is_null() {
+        // Remote discovery (Phase 11): broadcast DISCOVER, invoke
+        // the callback per ANNOUNCE responder.
+        // B-11 async approximation: ASYNC polls re-discover with a
+        // short budget instead of blocking for the full timeout
+        // (timeout==0 sync means "do not wait").
+        let app_filter = if t_app == Guid::ZERO {
             None
         } else {
-            let t = unsafe { &*(template as *const DpSessionDesc2) };
-            if t.guid_application == Guid::ZERO {
-                None
-            } else {
-                Some(t.guid_application)
-            }
+            Some(t_app)
         };
-        let results = super::transport::discover(timeout, app_filter);
-        let cb: EnumSessionsCb = unsafe { std::mem::transmute_copy(&callback) };
+        let budget = if flags & DPENUMSESSIONS_ASYNC != 0 {
+            if timeout == 0 { 30 } else { timeout.min(200) }
+        } else {
+            timeout
+        };
+        let results = super::transport::discover(budget, app_filter);
+        let mut stopped = false;
         for (_addr, mut blob) in results {
-            // Relocate session_name pointer (offset 48) into this buffer:
-            // the ANNOUNCE blob carries the host process's address.
-            if blob.len() >= 80 {
-                let name_addr = unsafe { blob.as_mut_ptr().add(80) } as u32;
-                blob[48..52].copy_from_slice(&name_addr.to_le_bytes());
+            sanitize_announce_blob(&mut blob);
+            if blob.len() < 80 {
+                continue;
             }
+            let sflags = get_u32(&blob, 4);
+            let maxp = get_u32(&blob, 40);
+            let cur = get_u32(&blob, 44);
+            if !session_available(sflags, maxp, cur, flags) {
+                continue;
+            }
+            let inst = guid_from_bytes(&blob[8..24]);
+            if t_inst != Guid::ZERO && t_inst != inst {
+                continue;
+            }
+            // Name bytes (through the first NUL) in their own
+            // allocation; the desc struct itself is stack-aligned
+            // (B-19/B-25: never cast an untrusted Vec<u8> buffer).
+            let mut name_buf: Vec<u8> = blob[80..].to_vec();
+            if let Some(pos) = name_buf.iter().position(|&b| b == 0) {
+                name_buf.truncate(pos + 1);
+            } else {
+                name_buf.push(0);
+            }
+            let desc = DpSessionDesc2 {
+                dw_size: 80,
+                dw_flags: sflags,
+                guid_instance: inst,
+                guid_application: guid_from_bytes(&blob[24..40]),
+                dw_max_players: maxp,
+                dw_current_players: cur,
+                session_name: name_buf.as_mut_ptr(),
+                password: std::ptr::null_mut(),
+                dw_reserved1: 0,
+                dw_reserved2: 0,
+                dw_user1: 0,
+                dw_user2: 0,
+                dw_user3: 0,
+                dw_user4: 0,
+            };
             let mut tv = timeout;
-            let cont = unsafe { cb(blob.as_ptr() as *const DpSessionDesc2, &mut tv, 0, ctx) };
+            let cont = unsafe { cb(&desc, &mut tv, 0, ctx) };
             if cont == 0 {
+                stopped = true;
                 break;
             }
+        }
+        if !stopped {
+            send_timedout(cb, timeout, ctx);
         }
         return HResult::S_OK.0;
     }
@@ -1554,14 +2072,11 @@ unsafe fn enum_sessions_impl(
         if s.state != SessionState::Hosting && s.state != SessionState::Joined {
             return None;
         }
-        if !template.is_null() {
-            let t = unsafe { &*(template as *const DpSessionDesc2) };
-            if t.guid_instance != Guid::ZERO && t.guid_instance != s.session_guid {
-                return None;
-            }
-            if t.guid_application != Guid::ZERO && t.guid_application != s.application_guid {
-                return None;
-            }
+        if t_inst != Guid::ZERO && t_inst != s.session_guid {
+            return None;
+        }
+        if t_app != Guid::ZERO && t_app != s.application_guid {
+            return None;
         }
         Some((
             s.session_guid,
@@ -1573,10 +2088,15 @@ unsafe fn enum_sessions_impl(
         ))
     });
     let Some((inst, app, sflags, maxp, cur, sname)) = snapshot else {
+        send_timedout(cb, timeout, ctx);
         return HResult::S_OK.0;
     };
-    let mut blob = vec![0u8; 80 + sname.len() + 1];
-    let name_ptr = unsafe { blob.as_mut_ptr().add(80) };
+    if !session_available(sflags, maxp, cur, flags) {
+        send_timedout(cb, timeout, ctx);
+        return HResult::S_OK.0;
+    }
+    let mut name_buf = ansi_encode(&sname);
+    name_buf.push(0);
     let desc = DpSessionDesc2 {
         dw_size: 80,
         dw_flags: sflags,
@@ -1584,7 +2104,7 @@ unsafe fn enum_sessions_impl(
         guid_application: app,
         dw_max_players: maxp,
         dw_current_players: cur,
-        session_name: name_ptr,
+        session_name: name_buf.as_mut_ptr(),
         password: std::ptr::null_mut(),
         dw_reserved1: 0,
         dw_reserved2: 0,
@@ -1593,25 +2113,60 @@ unsafe fn enum_sessions_impl(
         dw_user3: 0,
         dw_user4: 0,
     };
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            &desc as *const DpSessionDesc2 as *const u8,
-            blob.as_mut_ptr(),
-            core::mem::size_of::<DpSessionDesc2>(),
-        );
-        std::ptr::copy_nonoverlapping(sname.as_ptr(), name_ptr, sname.len());
-    }
-    let cb: EnumSessionsCb = unsafe { std::mem::transmute_copy(&callback) };
     let mut timeout_val = timeout;
-    let _cont = unsafe {
-        cb(
-            blob.as_ptr() as *const DpSessionDesc2,
-            &mut timeout_val,
-            0,
-            ctx,
-        )
-    };
+    let cont = unsafe { cb(&desc, &mut timeout_val, 0, ctx) };
+    if cont != 0 {
+        send_timedout(cb, timeout, ctx);
+    }
     HResult::S_OK.0
+}
+
+/// B-11 availability filter for EnumSessions results.
+fn session_available(sflags: u32, maxp: u32, cur: u32, enum_flags: u32) -> bool {
+    if enum_flags & DPENUMSESSIONS_ALL != 0 {
+        return true;
+    }
+    if sflags & (DPSESSION_NEWPLAYERSDISABLED | DPSESSION_JOINDISABLED) != 0 {
+        return false;
+    }
+    if maxp != 0 && cur >= maxp {
+        return false;
+    }
+    if sflags & DPSESSION_PASSWORDREQUIRED != 0 && enum_flags & DPENUMSESSIONS_PASSWORDREQUIRED == 0
+    {
+        return false;
+    }
+    true
+}
+
+/// B-19: never hand the callback a raw remote desc: fix dwSize,
+/// drop the password/reserved pointer fields, and clamp counts.
+fn sanitize_announce_blob(blob: &mut Vec<u8>) {
+    if blob.len() >= 80 {
+        put_u32(blob, 0, 80);
+        blob[52..56].fill(0); // lpszPassword: no remote pointers
+        blob[56..64].fill(0); // dwReserved1/2
+        let maxp = get_u32(blob, 40).min(0x0001_0000);
+        put_u32(blob, 40, maxp);
+        let cur = get_u32(blob, 44);
+        let cur = if maxp != 0 {
+            cur.min(maxp)
+        } else {
+            cur.min(0x0001_0000)
+        };
+        put_u32(blob, 44, cur);
+    }
+}
+
+fn guid_from_bytes(b: &[u8]) -> Guid {
+    let mut d4 = [0u8; 8];
+    d4.copy_from_slice(&b[8..16]);
+    Guid::new(
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        u16::from_le_bytes([b[4], b[5]]),
+        u16::from_le_bytes([b[6], b[7]]),
+        d4,
+    )
 }
 
 // ------------------------------------------ Phase 10 slice 3: completion
@@ -1627,7 +2182,7 @@ pub unsafe extern "system" fn add_group_to_group(
 }
 
 unsafe fn add_group_to_group_impl(_this: *mut c_void, parent: u32, group: u32) -> u32 {
-    with_session(|s| {
+    let hr = with_session(|s| {
         if !s.groups.contains_key(&parent) || !s.groups.contains_key(&group) {
             return hresults::DPERR_INVALIDGROUP.0;
         }
@@ -1654,7 +2209,11 @@ unsafe fn add_group_to_group_impl(_this: *mut c_void, parent: u32, group: u32) -
         }
         s.groups.get_mut(&group).unwrap().parent = parent;
         HResult::S_OK.0
-    })
+    });
+    if hr == HResult::S_OK.0 {
+        super::transport::replicate(super::transport::encode_group_parent(parent, group, true));
+    }
+    hr
 }
 
 pub unsafe extern "system" fn delete_group_from_group(
@@ -1668,16 +2227,23 @@ pub unsafe extern "system" fn delete_group_from_group(
 }
 
 unsafe fn delete_group_from_group_impl(_this: *mut c_void, parent: u32, group: u32) -> u32 {
-    with_session(|s| {
+    // B-22: deleting a relation that does not exist is an error,
+    // not silent S_OK.
+    let hr = with_session(|s| {
         if !s.groups.contains_key(&parent) || !s.groups.contains_key(&group) {
             return hresults::DPERR_INVALIDGROUP.0;
         }
         let g = s.groups.get_mut(&group).unwrap();
-        if g.parent == parent {
-            g.parent = 0;
+        if g.parent != parent {
+            return hresults::DPERR_INVALIDGROUP.0;
         }
+        g.parent = 0;
         HResult::S_OK.0
-    })
+    });
+    if hr == HResult::S_OK.0 {
+        super::transport::replicate(super::transport::encode_group_parent(parent, group, false));
+    }
+    hr
 }
 
 pub unsafe extern "system" fn enum_groups_in_group(
@@ -1705,11 +2271,11 @@ unsafe fn enum_groups_in_group_impl(
     if !exists {
         return hresults::DPERR_INVALIDGROUP.0;
     }
-    let snapshot: Vec<(u32, String)> = with_session(|s| {
+    let snapshot: Vec<(u32, String, u32, u32)> = with_session(|s| {
         s.groups
             .iter()
             .filter(|(_, g)| g.parent == group)
-            .map(|(id, g)| (*id, g.name.clone()))
+            .map(|(id, g)| group_snapshot_row(s, *id, g))
             .collect()
     });
     invoke_name_callbacks(callback, ctx, snapshot)
@@ -1725,6 +2291,275 @@ fn read_blob_size(ptr: *mut c_void) -> Option<usize> {
     } else {
         Some(size)
     }
+}
+
+/// B-01: total size of a DPADDRESS chunk list. The first chunk must
+/// be DPAID_TotalSize (16-byte GUID + DWORD payload length 4 +
+/// DWORD total), exactly as EnumConnections/GetPlayerAddress hand
+/// out. (read_blob_size's dwSize interpretation rejected these:
+/// the GUID's first dword read as a ~320 MB length.)
+fn address_list_size(ptr: *const u8) -> Option<usize> {
+    if ptr.is_null() {
+        return None;
+    }
+    let guid = unsafe { std::slice::from_raw_parts(ptr, 16) };
+    if guid != win32_abi::guid_bytes(&guids::DPAID_TotalSize) {
+        return None;
+    }
+    let payload_len = unsafe { std::ptr::read_unaligned(ptr.add(16) as *const u32) };
+    if payload_len != 4 {
+        return None;
+    }
+    let total = unsafe { std::ptr::read_unaligned(ptr.add(20) as *const u32) } as usize;
+    (24..=MAX_COPY_SIZE as usize)
+        .contains(&total)
+        .then_some(total)
+}
+
+// ------------------------------------------ B-20: group connection
+// deep copy. The stored form is a packed buffer:
+//   "DPXC" | total_len | header_len | 7 x u32 sub-offsets | payload
+// Payload = DPLCONNECTION header copy, then deep-copied session
+// desc (+name/password strings), player DPNAME (+strings) and
+// address bytes. Pointer fields inside the payload hold payload-
+// relative offsets; Get rewrites them to the caller's buffer.
+// Blobs that do not parse as DPLCONNECTION fall back to the
+// legacy raw store (default group connection is a bare DPADDRESS).
+const CONN_PACK_MAGIC: &[u8; 4] = b"DPXC";
+const CONN_PACK_HDR: usize = 40;
+
+struct ConnLayout {
+    header_len: usize,
+    desc_field: usize,
+    name_field: usize,
+    addr_field: usize,
+    addr_size_field: usize,
+    dpname_len: usize,
+}
+
+fn conn_layout() -> ConnLayout {
+    let ps = core::mem::size_of::<usize>();
+    let desc_field = 8;
+    let name_field = 8 + ps;
+    let guid_off = name_field + ps;
+    let addr_field = guid_off + 16;
+    let addr_size_field = addr_field + ps;
+    ConnLayout {
+        header_len: addr_size_field + 4,
+        desc_field,
+        name_field,
+        addr_field,
+        addr_size_field,
+        dpname_len: 8 + 2 * ps,
+    }
+}
+
+#[cfg(test)]
+fn conn_read_ptr(buf: &[u8], off: usize) -> usize {
+    if core::mem::size_of::<usize>() == 4 {
+        get_u32(buf, off) as usize
+    } else {
+        let mut b = [0u8; 8];
+        if off + 8 <= buf.len() {
+            b.copy_from_slice(&buf[off..off + 8]);
+        }
+        usize::from_le_bytes(b)
+    }
+}
+
+fn conn_put_ptr(buf: &mut [u8], off: usize, v: usize) {
+    if core::mem::size_of::<usize>() == 4 {
+        if off + 4 <= buf.len() {
+            put_u32(buf, off, v as u32);
+        }
+    } else if off + 8 <= buf.len() {
+        buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    }
+}
+
+unsafe fn conn_read_ptr_at(ptr: *const u8, off: usize) -> usize {
+    unsafe { std::ptr::read_unaligned(ptr.add(off) as *const usize) }
+}
+
+unsafe fn conn_bounded_cstr(ptr: *const u8) -> Option<Vec<u8>> {
+    if ptr.is_null() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for i in 0..4096usize {
+        let b = unsafe { *ptr.add(i) };
+        if b == 0 {
+            return Some(out);
+        }
+        out.push(b);
+    }
+    None
+}
+
+/// Deep-copy a caller DPLCONNECTION into packed storage (B-20).
+/// Returns None when the blob does not parse (legacy fallback).
+unsafe fn pack_group_connection(conn: *mut c_void) -> Option<Vec<u8>> {
+    if conn.is_null() {
+        return None;
+    }
+    let base = conn as *const u8;
+    let dw_size = get_u32(unsafe { std::slice::from_raw_parts(base, 4) }, 0) as usize;
+    let lay = conn_layout();
+    if dw_size < lay.header_len || dw_size > MAX_COPY_SIZE as usize {
+        return None;
+    }
+    let header = copy_in(conn, dw_size as u32)?;
+    let ps = core::mem::size_of::<usize>();
+
+    // Session desc (+ name/password strings).
+    let desc_ptr = unsafe { conn_read_ptr_at(base, lay.desc_field) } as *const u8;
+    let mut desc_block: Option<Vec<u8>> = None;
+    let mut desc_name: Option<Vec<u8>> = None;
+    let mut desc_pass: Option<Vec<u8>> = None;
+    if !desc_ptr.is_null() {
+        let dsz = unsafe { std::ptr::read_unaligned(desc_ptr as *const u32) } as usize;
+        if dsz < 80 {
+            return None;
+        }
+        let mut d = unsafe { std::slice::from_raw_parts(desc_ptr, 80) }.to_vec();
+        let name_p = unsafe { conn_read_ptr_at(desc_ptr, 48) } as *const u8;
+        let pass_p = unsafe { conn_read_ptr_at(desc_ptr, 48 + ps) } as *const u8;
+        if !name_p.is_null() {
+            desc_name = Some(unsafe { conn_bounded_cstr(name_p) }?);
+        }
+        if !pass_p.is_null() {
+            desc_pass = Some(unsafe { conn_bounded_cstr(pass_p) }?);
+        }
+        conn_put_ptr(&mut d, 48, 0);
+        conn_put_ptr(&mut d, 48 + ps, 0);
+        desc_block = Some(d);
+    }
+
+    // Player DPNAME (+ short/long strings).
+    let name_ptr = unsafe { conn_read_ptr_at(base, lay.name_field) } as *const u8;
+    let mut dpname_block: Option<Vec<u8>> = None;
+    let mut dp_short: Option<Vec<u8>> = None;
+    let mut dp_long: Option<Vec<u8>> = None;
+    if !name_ptr.is_null() {
+        let mut d = unsafe { std::slice::from_raw_parts(name_ptr, lay.dpname_len) }.to_vec();
+        let short_p = unsafe { conn_read_ptr_at(name_ptr, 8) } as *const u8;
+        let long_p = unsafe { conn_read_ptr_at(name_ptr, 8 + ps) } as *const u8;
+        if !short_p.is_null() {
+            dp_short = Some(unsafe { conn_bounded_cstr(short_p) }?);
+        }
+        if !long_p.is_null() {
+            dp_long = Some(unsafe { conn_bounded_cstr(long_p) }?);
+        }
+        conn_put_ptr(&mut d, 8, 0);
+        conn_put_ptr(&mut d, 8 + ps, 0);
+        dpname_block = Some(d);
+    }
+
+    // Address bytes.
+    let addr_ptr = unsafe { conn_read_ptr_at(base, lay.addr_field) } as *const u8;
+    let addr_size =
+        unsafe { std::ptr::read_unaligned(base.add(lay.addr_size_field) as *const u32) } as usize;
+    let mut addr_block: Option<Vec<u8>> = None;
+    if !addr_ptr.is_null() && addr_size > 0 {
+        if addr_size > MAX_COPY_SIZE as usize {
+            return None;
+        }
+        addr_block = Some(unsafe { std::slice::from_raw_parts(addr_ptr, addr_size) }.to_vec());
+    }
+
+    // Assemble payload: header | desc | name | pass | dpname |
+    // short | long | address. Pointer fields take payload offsets.
+    let mut payload = header;
+    let mut offs = [0u32; 7]; // desc, desc_name, desc_pass, dpname, short, long, addr
+    if let Some(d) = desc_block {
+        offs[0] = payload.len() as u32;
+        payload.extend_from_slice(&d);
+    }
+    if let Some(n) = &desc_name {
+        offs[1] = payload.len() as u32;
+        payload.extend_from_slice(n);
+        payload.push(0);
+    }
+    if let Some(p) = &desc_pass {
+        offs[2] = payload.len() as u32;
+        payload.extend_from_slice(p);
+        payload.push(0);
+    }
+    if let Some(d) = dpname_block {
+        offs[3] = payload.len() as u32;
+        payload.extend_from_slice(&d);
+    }
+    if let Some(s) = &dp_short {
+        offs[4] = payload.len() as u32;
+        payload.extend_from_slice(s);
+        payload.push(0);
+    }
+    if let Some(l) = &dp_long {
+        offs[5] = payload.len() as u32;
+        payload.extend_from_slice(l);
+        payload.push(0);
+    }
+    if let Some(a) = &addr_block {
+        offs[6] = payload.len() as u32;
+        payload.extend_from_slice(a);
+    }
+    conn_put_ptr(&mut payload, lay.desc_field, offs[0] as usize);
+    conn_put_ptr(&mut payload, lay.name_field, offs[3] as usize);
+    conn_put_ptr(&mut payload, lay.addr_field, offs[6] as usize);
+    if offs[0] != 0 {
+        let d = offs[0] as usize;
+        conn_put_ptr(&mut payload, d + 48, offs[1] as usize);
+        conn_put_ptr(&mut payload, d + 48 + ps, offs[2] as usize);
+    }
+    if offs[3] != 0 {
+        let d = offs[3] as usize;
+        conn_put_ptr(&mut payload, d + 8, offs[4] as usize);
+        conn_put_ptr(&mut payload, d + 8 + ps, offs[5] as usize);
+    }
+    let mut stored = Vec::with_capacity(CONN_PACK_HDR + payload.len());
+    stored.extend_from_slice(CONN_PACK_MAGIC);
+    stored.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    stored.extend_from_slice(&(lay.header_len as u32).to_le_bytes());
+    for o in offs {
+        stored.extend_from_slice(&o.to_le_bytes());
+    }
+    stored.extend_from_slice(&payload);
+    Some(stored)
+}
+
+/// Rewrite packed offsets to absolute pointers into `dst_base`.
+fn unpack_group_connection(stored: &[u8], dst_base: usize) -> Option<Vec<u8>> {
+    if stored.len() < CONN_PACK_HDR || &stored[0..4] != CONN_PACK_MAGIC {
+        return None;
+    }
+    let total = get_u32(stored, 4) as usize;
+    if total == 0 || CONN_PACK_HDR + total > stored.len() {
+        return None;
+    }
+    let mut offs = [0usize; 7];
+    for (i, o) in offs.iter_mut().enumerate() {
+        *o = get_u32(stored, 12 + i * 4) as usize;
+    }
+    let lay = conn_layout();
+    let ps = core::mem::size_of::<usize>();
+    let mut out = stored[CONN_PACK_HDR..CONN_PACK_HDR + total].to_vec();
+    let rewrite = |out: &mut [u8], field: usize, off: usize| {
+        if off != 0 {
+            conn_put_ptr(out, field, dst_base + off);
+        }
+    };
+    rewrite(&mut out, lay.desc_field, offs[0]);
+    rewrite(&mut out, lay.name_field, offs[3]);
+    rewrite(&mut out, lay.addr_field, offs[6]);
+    if offs[0] != 0 {
+        rewrite(&mut out, offs[0] + 48, offs[1]);
+        rewrite(&mut out, offs[0] + 48 + ps, offs[2]);
+    }
+    if offs[3] != 0 {
+        rewrite(&mut out, offs[3] + 8, offs[4]);
+        rewrite(&mut out, offs[3] + 8 + ps, offs[5]);
+    }
+    Some(out)
 }
 
 pub unsafe extern "system" fn get_group_connection_settings(
@@ -1751,7 +2586,25 @@ unsafe fn get_group_connection_settings_impl(
     }
     let found = with_session(|s| s.groups.get(&id).map(|g| g.connection.clone()));
     match found {
-        Some(bytes) => unsafe { probe_or_copy(data, size, &bytes) },
+        Some(bytes) => {
+            // B-20: packed deep copies rewrite their pointer fields
+            // to the caller's buffer; legacy blobs copy verbatim.
+            if bytes.len() >= 4 && &bytes[0..4] == CONN_PACK_MAGIC {
+                let total = get_u32(&bytes, 4) as usize;
+                let have = unsafe { read_u32(size) }.unwrap_or(0);
+                if data.is_null() || (have as usize) < total {
+                    // Probe: offsets template is never copied out.
+                    let template = bytes[CONN_PACK_HDR..].to_vec();
+                    return unsafe { probe_or_copy(data, size, &template) };
+                }
+                match unpack_group_connection(&bytes, data as *const u8 as usize) {
+                    Some(out) => unsafe { probe_or_copy(data, size, &out) },
+                    None => HResult::E_INVALIDARG.0,
+                }
+            } else {
+                unsafe { probe_or_copy(data, size, &bytes) }
+            }
+        }
         None => hresults::DPERR_INVALIDGROUP.0,
     }
 }
@@ -1773,11 +2626,20 @@ unsafe fn set_group_connection_settings_impl(
     id: u32,
     conn: *mut c_void,
 ) -> u32 {
-    let Some(size) = read_blob_size(conn) else {
-        return HResult::E_INVALIDARG.0;
-    };
-    let Some(bytes) = copy_in(conn, size as u32) else {
-        return HResult::E_INVALIDARG.0;
+    // B-20: deep-copy a DPLCONNECTION (desc/name/address) into one
+    // packed buffer; fall back to the legacy raw copy when the
+    // blob does not parse as DPLCONNECTION.
+    let bytes = match unsafe { pack_group_connection(conn) } {
+        Some(packed) => packed,
+        None => {
+            let Some(size) = read_blob_size(conn) else {
+                return HResult::E_INVALIDARG.0;
+            };
+            let Some(raw) = copy_in(conn, size as u32) else {
+                return HResult::E_INVALIDARG.0;
+            };
+            raw
+        }
     };
     let ok = with_session(|s| match s.groups.get_mut(&id) {
         Some(g) => {
@@ -1808,7 +2670,10 @@ unsafe fn initialize_connection_impl(_this: *mut c_void, conn: *mut c_void, _fla
         with_session(|s| s.connection_blob.clear());
         return HResult::S_OK.0;
     }
-    let Some(size) = read_blob_size(conn) else {
+    // B-01: EnumConnections blobs are DPADDRESS chunk lists (size
+    // from the DPAID_TotalSize chunk); fall back to the legacy
+    // dwSize-prefixed interpretation for hand-built buffers.
+    let Some(size) = address_list_size(conn as *const u8).or_else(|| read_blob_size(conn)) else {
         return HResult::E_INVALIDARG.0;
     };
     let Some(bytes) = copy_in(conn, size as u32) else {
@@ -1880,13 +2745,71 @@ unsafe fn send_chat_message_impl(
         return HResult::E_INVALIDARG.0;
     }
     let text = unsafe { read_cstr(msg_ptr) };
-    send_impl(
-        from,
-        to,
-        flags,
-        text.as_ptr() as *mut c_void,
-        text.len() as u32,
-    )
+    // B-21: deliver a DPMSG_CHAT wrapping DPCHAT, from
+    // DPID_SYSMSG — receivers parse dwType/idFrom/idTo and find
+    // the text at offset 36 (24 DPMSG_CHAT + 12 DPCHAT). Pointer
+    // fields are rewritten to the caller's buffer by Receive.
+    let to_group = with_session(|s| if s.groups.contains_key(&to) { to } else { 0 });
+    let textb = ansi_encode(&text);
+    let mut payload = vec![0u8; 36 + textb.len() + 1];
+    put_u32(&mut payload, 0, DPSYS_CHAT);
+    put_u32(&mut payload, 4, flags);
+    put_u32(&mut payload, 8, from);
+    put_u32(&mut payload, 12, to);
+    put_u32(&mut payload, 16, to_group);
+    put_u32(&mut payload, 24, 12); // DPCHAT.dwSize
+    put_u32(&mut payload, 28, flags); // DPCHAT.dwFlags
+    payload[36..36 + textb.len()].copy_from_slice(&textb);
+    let base = payload.as_ptr() as usize;
+    put_u32(&mut payload, 20, (base + 24) as u32); // lpChat
+    put_u32(&mut payload, 32, (base + 36) as u32); // lpszMessage
+    let wire_payload = payload.clone();
+    // Queue with from=DPID_SYSMSG (bypasses Send's local-sender
+    // rule), but validate the claimed sender/recipient like Send.
+    let result = with_session(|s| -> Result<Vec<u32>, u32> {
+        if s.state != SessionState::Hosting && s.state != SessionState::Joined {
+            return Err(hresults::DPERR_UNINITIALIZED.0);
+        }
+        if !s.players.get(&from).is_some_and(|p| p.local) {
+            return Err(hresults::DPERR_INVALIDPLAYER.0);
+        }
+        if to != 0 && !s.players.contains_key(&to) && !s.groups.contains_key(&to) {
+            return Err(hresults::DPERR_INVALIDPLAYER.0);
+        }
+        let signal = if is_local_recipient(s, from, to) {
+            if s.queue.len() >= MAX_QUEUE_MSGS || s.queued_bytes + payload.len() > MAX_QUEUE_BYTES {
+                return Err(hresults::DPERR_QUEUEFULL.0);
+            }
+            let id = s.next_msg_id;
+            s.next_msg_id = s.next_msg_id.wrapping_add(1);
+            if s.next_msg_id == 0 {
+                s.next_msg_id = 1;
+            }
+            let sig = local_recipients(s, from, to);
+            let n = payload.len();
+            s.queue.push_back(Msg {
+                id,
+                from: DPID_SYSMSG,
+                to,
+                flags,
+                priority: 0,
+                data: payload,
+            });
+            s.queued_bytes += n;
+            sig
+        } else {
+            Vec::new()
+        };
+        Ok(signal)
+    });
+    match result {
+        Ok(signal) => {
+            signal_player_events(&signal);
+            super::transport::route_outbound(from, to, flags, &wire_payload);
+            HResult::S_OK.0
+        }
+        Err(code) => code,
+    }
 }
 
 pub unsafe extern "system" fn start_session(_this: *mut c_void, _flags: u32, group: u32) -> u32 {
@@ -1975,17 +2898,20 @@ pub unsafe extern "system" fn set_group_owner(_this: *mut c_void, id: u32, owner
 }
 
 unsafe fn set_group_owner_impl(_this: *mut c_void, id: u32, owner: u32) -> u32 {
-    let ok = with_session(|s| match s.groups.get_mut(&id) {
+    let old = with_session(|s| match s.groups.get_mut(&id) {
         Some(g) => {
+            let old = g.owner;
             g.owner = owner;
-            true
+            Some(old)
         }
-        None => false,
+        None => None,
     });
-    if ok {
-        HResult::S_OK.0
-    } else {
-        hresults::DPERR_INVALIDGROUP.0
+    match old {
+        Some(old_owner) => {
+            super::transport::replicate(super::transport::encode_group_owner(id, owner, old_owner));
+            HResult::S_OK.0
+        }
+        None => hresults::DPERR_INVALIDGROUP.0,
     }
 }
 
@@ -2055,22 +2981,32 @@ unsafe fn get_message_queue_impl(
     _this: *mut c_void,
     from: u32,
     to: u32,
-    _flags: u32,
-    out_max: *mut u32,
-    out_num: *mut u32,
+    flags: u32,
+    out_msgs: *mut u32,
+    out_bytes: *mut u32,
 ) -> u32 {
-    if out_max.is_null() && out_num.is_null() {
+    // B-15: header order is (lpdwNumMsgs, lpdwNumBytes) — counts
+    // and payload bytes of queued messages matching from/to.
+    // DPMESSAGEQUEUE_SEND asks about the (untracked) send queue:
+    // report zeroes rather than the receive counts.
+    if out_msgs.is_null() && out_bytes.is_null() {
         return HResult::E_INVALIDARG.0;
     }
-    let num = with_session(|s| {
-        s.queue
-            .iter()
-            .filter(|m| (from == 0 || m.from == from) && (to == 0 || m.to == to))
-            .count() as u32
-    });
+    let (msgs, bytes) = if flags & 0x1 != 0 && flags & 0x2 == 0 {
+        (0u32, 0u32)
+    } else {
+        with_session(|s| {
+            s.queue
+                .iter()
+                .filter(|m| (from == 0 || m.from == from) && (to == 0 || m.to == to))
+                .fold((0u32, 0u32), |(n, b), m| {
+                    (n + 1, b.saturating_add(m.data.len() as u32))
+                })
+        })
+    };
     unsafe {
-        write_u32(out_max, 65535);
-        write_u32(out_num, num);
+        write_u32(out_msgs, msgs);
+        write_u32(out_bytes, bytes);
     }
     HResult::S_OK.0
 }
@@ -2106,19 +3042,31 @@ unsafe fn cancel_message_impl(_this: *mut c_void, msg_id: u32, _flags: u32) -> u
 
 pub unsafe extern "system" fn cancel_priority(
     _this: *mut c_void,
-    msg_id: u32,
-    _arg2: u32,
-    _arg3: u32,
+    min_priority: u32,
+    max_priority: u32,
+    flags: u32,
 ) -> u32 {
     // Panic containment (EV-034, REQ-ABI-005): vtable slots are
     // entry points too — never unwind across the ABI boundary.
-    catch_ffi(|| unsafe { cancel_priority_impl(_this, msg_id, _arg2, _arg3) })
+    catch_ffi(|| unsafe { cancel_priority_impl(_this, min_priority, max_priority, flags) })
 }
 
-unsafe fn cancel_priority_impl(_this: *mut c_void, msg_id: u32, _arg2: u32, _arg3: u32) -> u32 {
-    // Header leaves these params unnamed; INFERRED first param is the
-    // message ID (same cancellation as CancelMessage locally).
-    cancel_by_id(msg_id)
+unsafe fn cancel_priority_impl(
+    _this: *mut c_void,
+    _min_priority: u32,
+    _max_priority: u32,
+    _flags: u32,
+) -> u32 {
+    // B-08: header is CancelPriority(dwMinPriority, dwMaxPriority,
+    // dwFlags) — a priority range over *pending sends*. Sends here
+    // transmit immediately (no pending-send queue; reliable
+    // delivery is DPX1-v2 scope), so there is nothing to cancel and
+    // received messages must never be touched. (Previously the
+    // min-priority was treated as a message ID and deleted an
+    // unrelated queued message.) CancelMessage cancels a queued
+    // loopback message by SendEx ID.
+    let _ = _this;
+    HResult::S_OK.0
 }
 
 // ------------------------------------------ Phase 11: transport helpers
@@ -2129,11 +3077,20 @@ pub(crate) fn application_guid() -> Guid {
 }
 
 pub(crate) fn session_password() -> Vec<u8> {
-    with_session(|s| s.password.as_bytes().to_vec())
+    // B-14: wire bytes are the original CP1252 password bytes.
+    with_session(|s| ansi_encode(&s.password))
 }
 
 pub(crate) fn is_hosting() -> bool {
     with_session(|s| s.state == SessionState::Hosting)
+}
+
+/// B-03: record the host-assigned player ID from JOIN_ACK; the
+/// first local CreatePlayer consumes it (see create_player_impl).
+pub(crate) fn set_assigned_id(id: u32) {
+    if id != 0 {
+        with_session(|s| s.assigned_player_id = Some(id));
+    }
 }
 
 /// Roster membership probe for slot18/19 player-existence semantics
@@ -2156,18 +3113,24 @@ fn sanitize_remote_name(name: String) -> String {
 }
 
 pub(crate) fn enqueue_inbound(from: u32, to: u32, flags: u32, data: Vec<u8>) {
-    with_session(|s| {
+    // B-02: queue only when a local player is the recipient (the
+    // host must not keep peer-to-peer traffic it merely relays).
+    let signal = with_session(|s| -> Vec<u32> {
         // Drop late remote packets after Close/reset instead of
         // seeding the next session's queue (bug hunt EV-030).
         if s.state != SessionState::Hosting && s.state != SessionState::Joined {
-            return;
+            return Vec::new();
+        }
+        if !is_local_recipient(s, from, to) {
+            return Vec::new();
         }
         // EV-055: a flooding peer must not grow the queue without
         // bound; drop newest beyond the caps (remote senders get
         // no error channel — dropping is the transport contract).
         if s.queue.len() >= MAX_QUEUE_MSGS || s.queued_bytes + data.len() > MAX_QUEUE_BYTES {
-            return;
+            return Vec::new();
         }
+        let signal = local_recipients(s, from, to);
         let id = s.next_msg_id;
         s.next_msg_id = s.next_msg_id.wrapping_add(1);
         if s.next_msg_id == 0 {
@@ -2179,25 +3142,29 @@ pub(crate) fn enqueue_inbound(from: u32, to: u32, flags: u32, data: Vec<u8>) {
             from,
             to,
             flags,
+            priority: 0,
             data,
         });
         s.queued_bytes += n;
+        signal
     });
+    signal_player_events(&signal);
 }
 
 pub(crate) fn add_remote_player(name: String) -> u32 {
     let name = sanitize_remote_name(name);
-    let account = name.as_bytes().to_vec();
-    with_session(|s| {
+    let account = ansi_encode(&name);
+    let wire_name = name.clone();
+    let created = with_session(|s| {
         if s.state != SessionState::Hosting && s.state != SessionState::Joined {
-            return 0;
+            return None;
         }
         if !can_add_player(s) {
-            return 0; // host suppresses JOIN_ACK when id == 0 (B1)
+            return None; // host suppresses JOIN_ACK when id == 0 (B1)
         }
         let id = s.alloc_id();
         if id == 0 {
-            return 0; // EV-045: exhausted (host suppresses JOIN_ACK)
+            return None; // EV-045: exhausted (host suppresses JOIN_ACK)
         }
         s.players.insert(
             id,
@@ -2206,23 +3173,51 @@ pub(crate) fn add_remote_player(name: String) -> u32 {
                 data: Vec::new(),
                 flags: 0,
                 account,
+                local: false,
+                event: 0,
             },
         );
-        id
-    })
+        Some(id)
+    });
+    match created {
+        Some(id) => {
+            // B-05: the host app learns about the join via Receive.
+            queue_sysmsg(sysmsg_create(
+                DPPLAYERTYPE_PLAYER,
+                id,
+                &wire_name,
+                &[],
+                0,
+                0,
+                entity_count(),
+            ));
+            id
+        }
+        None => 0,
+    }
 }
 
 pub(crate) fn remove_player(id: u32) {
-    with_session(|s| {
+    let snap = with_session(|s| {
         // State guard (EV-034, same pattern as EV-030 enqueue): a late
         // LEAVE processed after Close/reopen must not evict a player
         // belonging to the next session.
         if s.state != SessionState::Hosting && s.state != SessionState::Joined {
-            return;
+            return None;
         }
-        s.players.remove(&id);
+        let p = s.players.remove(&id)?;
+        let parent = s
+            .groups
+            .iter()
+            .find(|(_, g)| g.members.contains(&id))
+            .map(|(gid, _)| *gid)
+            .unwrap_or(0);
         scrub_player_from_groups(s, id);
+        Some((p.name.clone(), p.data.clone(), p.flags, parent))
     });
+    if let Some((n, d, f, parent)) = snap {
+        queue_sysmsg(sysmsg_destroy(DPPLAYERTYPE_PLAYER, id, &n, &d, parent, f));
+    }
 }
 
 /// (id, name) snapshot for JOIN_ACK rosters (bug 1.2 fix).
@@ -2243,52 +3238,101 @@ pub(crate) fn insert_player_with_id(id: u32, name: String) {
         return;
     }
     let name = sanitize_remote_name(name);
-    with_session(|s| {
+    enum Outcome {
+        Created,
+        Renamed(String),
+        Unchanged,
+        Ignored,
+    }
+    let outcome = with_session(|s| {
         if s.state != SessionState::Hosting && s.state != SessionState::Joined {
-            return;
+            return Outcome::Ignored;
         }
         match s.players.get_mut(&id) {
             Some(p) => {
-                p.name = name.clone();
-                p.account = name.into_bytes();
+                if p.name == name {
+                    Outcome::Unchanged
+                } else {
+                    p.name = name.clone();
+                    p.account = ansi_encode(&name);
+                    Outcome::Renamed(name)
+                }
             }
             None => {
                 s.players.insert(
                     id,
                     PlayerInfo {
-                        account: name.as_bytes().to_vec(),
+                        account: ansi_encode(&name),
                         name,
                         data: Vec::new(),
                         flags: 0,
+                        local: false,
+                        event: 0,
                     },
                 );
+                Outcome::Created
             }
         }
     });
+    match outcome {
+        Outcome::Created => {
+            let n = with_session(|s| s.players.get(&id).map(|p| p.name.clone()));
+            if let Some(n) = n {
+                queue_sysmsg(sysmsg_create(
+                    DPPLAYERTYPE_PLAYER,
+                    id,
+                    &n,
+                    &[],
+                    0,
+                    0,
+                    entity_count(),
+                ));
+            }
+        }
+        Outcome::Renamed(n) => {
+            queue_sysmsg(sysmsg_set_name(DPPLAYERTYPE_PLAYER, id, &n));
+        }
+        _ => {}
+    }
 }
 
 /// Rename an existing player (remote name updates, bug 3.1 fix).
 pub(crate) fn rename_player(id: u32, name: String) {
     let name = sanitize_remote_name(name);
-    with_session(|s| {
+    let changed = with_session(|s| {
         // State guard (EV-034): a late NAME_UPDATE after Close/reopen
         // must not rename a player belonging to the next session.
         if s.state != SessionState::Hosting && s.state != SessionState::Joined {
-            return;
+            return false;
         }
         if let Some(p) = s.players.get_mut(&id) {
-            p.account = name.as_bytes().to_vec();
-            p.name = name;
+            if p.name == name {
+                return false;
+            }
+            p.account = ansi_encode(&name);
+            p.name = name.clone();
+            true
+        } else {
+            false
         }
     });
+    if changed {
+        queue_sysmsg(sysmsg_set_name(DPPLAYERTYPE_PLAYER, id, &name));
+    }
 }
 
-/// This endpoint's joined player ID for LEAVE packets (bug 2.4 fix):
-/// the smallest non-host player ID while Joined, else 0.
+/// This endpoint's joined player ID for LEAVE packets (bug 2.4 fix,
+/// B-17): the host-assigned ID when known (works even before
+/// CreatePlayer), else the smallest non-host player ID while
+/// Joined, else 0. The host resolves LEAVE by sender address, so
+/// stop() always sends it while Joined.
 pub(crate) fn leave_id() -> u32 {
     with_session(|s| {
         if s.state != SessionState::Joined {
             return 0;
+        }
+        if let Some(a) = s.assigned_player_id {
+            return a;
         }
         s.players
             .keys()
@@ -2297,6 +3341,432 @@ pub(crate) fn leave_id() -> u32 {
             .copied()
             .unwrap_or(0)
     })
+}
+
+// ------------------------------------------ B-05: system messages
+//
+// Layouts are the dplay.h DPMSG_* structures at 32-bit ABI offsets
+// with data/name bytes trailing the fixed part; pointer fields
+// hold this allocation's base+offset and are rewritten to the
+// caller's buffer by fixup_message_pointers on Receive.
+// System messages are generated only for *remote-originated*
+// changes (the local creator already knows its own objects, and
+// the oracle harness counts depend on that).
+
+fn sysmsg_create(
+    ptype: u32,
+    id: u32,
+    name: &str,
+    data: &[u8],
+    parent: u32,
+    flags: u32,
+    current: u32,
+) -> Vec<u8> {
+    let nameb = ansi_encode(name);
+    let mut v = vec![0u8; 48 + data.len() + 2 * (nameb.len() + 1)];
+    put_u32(&mut v, 0, DPSYS_CREATEPLAYERORGROUP);
+    put_u32(&mut v, 4, ptype);
+    put_u32(&mut v, 8, id);
+    put_u32(&mut v, 12, current);
+    put_u32(&mut v, 20, data.len() as u32);
+    put_u32(&mut v, 24, 16); // dpnName.dwSize
+    put_u32(&mut v, 40, parent);
+    put_u32(&mut v, 44, flags);
+    v[48..48 + data.len()].copy_from_slice(data);
+    let short_off = 48 + data.len();
+    v[short_off..short_off + nameb.len()].copy_from_slice(&nameb);
+    let long_off = short_off + nameb.len() + 1;
+    v[long_off..long_off + nameb.len()].copy_from_slice(&nameb);
+    let base = v.as_ptr() as usize;
+    put_u32(&mut v, 16, (base + 48) as u32);
+    put_u32(&mut v, 32, (base + short_off) as u32);
+    put_u32(&mut v, 36, (base + long_off) as u32);
+    v
+}
+
+fn sysmsg_destroy(
+    ptype: u32,
+    id: u32,
+    name: &str,
+    data: &[u8],
+    parent: u32,
+    flags: u32,
+) -> Vec<u8> {
+    let nameb = ansi_encode(name);
+    let mut v = vec![0u8; 52 + data.len() + 2 * (nameb.len() + 1)];
+    put_u32(&mut v, 0, DPSYS_DESTROYPLAYERORGROUP);
+    put_u32(&mut v, 4, ptype);
+    put_u32(&mut v, 8, id);
+    put_u32(&mut v, 16, 0); // dwLocalDataSize (none tracked separately)
+    put_u32(&mut v, 24, data.len() as u32); // dwRemoteDataSize
+    put_u32(&mut v, 28, 16);
+    put_u32(&mut v, 44, parent);
+    put_u32(&mut v, 48, flags);
+    v[52..52 + data.len()].copy_from_slice(data);
+    let short_off = 52 + data.len();
+    v[short_off..short_off + nameb.len()].copy_from_slice(&nameb);
+    let long_off = short_off + nameb.len() + 1;
+    v[long_off..long_off + nameb.len()].copy_from_slice(&nameb);
+    let base = v.as_ptr() as usize;
+    put_u32(&mut v, 12, (base + 52) as u32);
+    put_u32(&mut v, 20, (base + 52) as u32);
+    put_u32(&mut v, 36, (base + short_off) as u32);
+    put_u32(&mut v, 40, (base + long_off) as u32);
+    v
+}
+
+fn sysmsg_set_data(ptype: u32, id: u32, data: &[u8]) -> Vec<u8> {
+    let mut v = vec![0u8; 20 + data.len()];
+    put_u32(&mut v, 0, DPSYS_SETPLAYERORGROUPDATA);
+    put_u32(&mut v, 4, ptype);
+    put_u32(&mut v, 8, id);
+    put_u32(&mut v, 16, data.len() as u32);
+    v[20..20 + data.len()].copy_from_slice(data);
+    let base = v.as_ptr() as usize;
+    put_u32(&mut v, 12, (base + 20) as u32);
+    v
+}
+
+fn sysmsg_set_name(ptype: u32, id: u32, name: &str) -> Vec<u8> {
+    let nameb = ansi_encode(name);
+    let mut v = vec![0u8; 28 + 2 * (nameb.len() + 1)];
+    put_u32(&mut v, 0, DPSYS_SETPLAYERORGROUPNAME);
+    put_u32(&mut v, 4, ptype);
+    put_u32(&mut v, 8, id);
+    put_u32(&mut v, 12, 16);
+    v[28..28 + nameb.len()].copy_from_slice(&nameb);
+    let long_off = 28 + nameb.len() + 1;
+    v[long_off..long_off + nameb.len()].copy_from_slice(&nameb);
+    let base = v.as_ptr() as usize;
+    put_u32(&mut v, 20, (base + 28) as u32);
+    put_u32(&mut v, 24, (base + long_off) as u32);
+    v
+}
+
+fn sysmsg_pair(ty: u32, a: u32, b: u32) -> Vec<u8> {
+    let mut v = vec![0u8; 12];
+    put_u32(&mut v, 0, ty);
+    put_u32(&mut v, 4, a);
+    put_u32(&mut v, 8, b);
+    v
+}
+
+fn queue_sysmsg_locked(s: &mut SessionInner, data: Vec<u8>) -> bool {
+    if s.queue.len() >= MAX_QUEUE_MSGS || s.queued_bytes + data.len() > MAX_QUEUE_BYTES {
+        return false;
+    }
+    let id = s.next_msg_id;
+    s.next_msg_id = s.next_msg_id.wrapping_add(1);
+    if s.next_msg_id == 0 {
+        s.next_msg_id = 1;
+    }
+    let n = data.len();
+    s.queue.push_back(Msg {
+        id,
+        from: DPID_SYSMSG,
+        to: 0,
+        flags: 0,
+        priority: 0,
+        data,
+    });
+    s.queued_bytes += n;
+    true
+}
+
+fn queue_sysmsg(data: Vec<u8>) {
+    with_session(|s| {
+        if s.state == SessionState::Hosting || s.state == SessionState::Joined {
+            let _ = queue_sysmsg_locked(s, data);
+        }
+    });
+}
+
+fn entity_count() -> u32 {
+    with_session(|s| (s.players.len() + s.groups.len()) as u32)
+}
+
+/// B-17/B-05: HOST_CLOSED from the host becomes DPMSG_SESSIONLOST
+/// and the session is marked Closed (queue retained for one
+/// final Receive of the SESSIONLOST message).
+pub(crate) fn note_session_lost() {
+    let signal = with_session(|s| -> Vec<u32> {
+        if s.state != SessionState::Joined && s.state != SessionState::Hosting {
+            return Vec::new();
+        }
+        let sig = local_recipients(s, DPID_SYSMSG, 0);
+        s.state = SessionState::Closed;
+        let mut v = vec![0u8; 4];
+        put_u32(&mut v, 0, DPSYS_SESSIONLOST);
+        let _ = queue_sysmsg_locked(s, v);
+        sig
+    });
+    signal_player_events(&signal);
+}
+
+pub(crate) fn apply_remote_player_data(id: u32, data: Vec<u8>) {
+    let wire = data.clone();
+    let changed = with_session(|s| {
+        if s.state != SessionState::Hosting && s.state != SessionState::Joined {
+            return false;
+        }
+        match s.players.get_mut(&id) {
+            Some(p) => {
+                let changed = p.data != data;
+                if changed {
+                    p.data = data;
+                }
+                changed
+            }
+            None => false,
+        }
+    });
+    if changed {
+        queue_sysmsg(sysmsg_set_data(DPPLAYERTYPE_PLAYER, id, &wire));
+    }
+}
+
+pub(crate) fn insert_group_with_id(
+    id: u32,
+    parent: u32,
+    owner: u32,
+    flags: u32,
+    name: String,
+    data: Vec<u8>,
+) {
+    if id == 0 {
+        return;
+    }
+    let name = sanitize_remote_name(name);
+    enum Out {
+        Created,
+        NameChanged,
+        DataChanged,
+        Unchanged,
+        Ignored,
+    }
+    let out = with_session(|s| {
+        if s.state != SessionState::Hosting && s.state != SessionState::Joined {
+            return Out::Ignored;
+        }
+        match s.groups.get_mut(&id) {
+            Some(g) => {
+                let nc = g.name != name;
+                let dc = g.data != data;
+                g.parent = parent;
+                g.owner = owner;
+                g.flags = flags;
+                g.name = name;
+                g.data = data;
+                if nc {
+                    Out::NameChanged
+                } else if dc {
+                    Out::DataChanged
+                } else {
+                    Out::Unchanged
+                }
+            }
+            None => {
+                s.groups.insert(
+                    id,
+                    GroupInfo {
+                        name,
+                        data,
+                        parent,
+                        members: std::collections::BTreeSet::new(),
+                        owner,
+                        flags,
+                        connection: connection_blob(&guids::DPSPGUID_TCPIP),
+                    },
+                );
+                Out::Created
+            }
+        }
+    });
+    let snap = with_session(|s| {
+        s.groups
+            .get(&id)
+            .map(|g| (g.name.clone(), g.data.clone(), g.parent, g.flags))
+    });
+    if let Some((n, d, p, f)) = snap {
+        match out {
+            Out::Created => queue_sysmsg(sysmsg_create(
+                DPPLAYERTYPE_GROUP,
+                id,
+                &n,
+                &d,
+                p,
+                f,
+                entity_count(),
+            )),
+            Out::NameChanged => queue_sysmsg(sysmsg_set_name(DPPLAYERTYPE_GROUP, id, &n)),
+            Out::DataChanged => queue_sysmsg(sysmsg_set_data(DPPLAYERTYPE_GROUP, id, &d)),
+            _ => {}
+        }
+    }
+}
+
+pub(crate) fn remove_group_remote(id: u32) {
+    let snap = with_session(|s| {
+        if s.state != SessionState::Hosting && s.state != SessionState::Joined {
+            return None;
+        }
+        let dead = s.groups.remove(&id)?;
+        let new_parent = dead.parent;
+        for g in s.groups.values_mut() {
+            if g.parent == id {
+                g.parent = new_parent;
+            }
+        }
+        Some((
+            dead.name.clone(),
+            dead.data.clone(),
+            dead.parent,
+            dead.flags,
+        ))
+    });
+    if let Some((n, d, p, f)) = snap {
+        queue_sysmsg(sysmsg_destroy(DPPLAYERTYPE_GROUP, id, &n, &d, p, f));
+    }
+}
+
+pub(crate) fn apply_remote_group_data(id: u32, data: Vec<u8>) {
+    let changed = with_session(|s| {
+        if s.state != SessionState::Hosting && s.state != SessionState::Joined {
+            return false;
+        }
+        match s.groups.get_mut(&id) {
+            Some(g) => {
+                let c = g.data != data;
+                if c {
+                    g.data = data;
+                }
+                c
+            }
+            None => false,
+        }
+    });
+    if changed {
+        let cur = with_session(|s| {
+            s.groups
+                .get(&id)
+                .map(|g| g.data.clone())
+                .unwrap_or_default()
+        });
+        queue_sysmsg(sysmsg_set_data(DPPLAYERTYPE_GROUP, id, &cur));
+    }
+}
+
+pub(crate) fn apply_remote_group_name(id: u32, name: String) {
+    let name = sanitize_remote_name(name);
+    let changed = with_session(|s| {
+        if s.state != SessionState::Hosting && s.state != SessionState::Joined {
+            return false;
+        }
+        match s.groups.get_mut(&id) {
+            Some(g) => {
+                let c = g.name != name;
+                if c {
+                    g.name = name.clone();
+                }
+                c
+            }
+            None => false,
+        }
+    });
+    if changed {
+        queue_sysmsg(sysmsg_set_name(DPPLAYERTYPE_GROUP, id, &name));
+    }
+}
+
+pub(crate) fn apply_remote_group_member(group: u32, player: u32, add: bool) {
+    let changed = with_session(|s| {
+        if s.state != SessionState::Hosting && s.state != SessionState::Joined {
+            return false;
+        }
+        let Some(g) = s.groups.get_mut(&group) else {
+            return false;
+        };
+        if add {
+            g.members.insert(player)
+        } else {
+            g.members.remove(&player)
+        }
+    });
+    if changed {
+        queue_sysmsg(sysmsg_pair(
+            if add {
+                DPSYS_ADDPLAYERTOGROUP
+            } else {
+                DPSYS_DELETEPLAYERFROMGROUP
+            },
+            group,
+            player,
+        ));
+    }
+}
+
+pub(crate) fn apply_remote_group_parent(parent: u32, group: u32, add: bool) {
+    let changed = with_session(|s| {
+        if s.state != SessionState::Hosting && s.state != SessionState::Joined {
+            return false;
+        }
+        if !s.groups.contains_key(&parent) {
+            return false;
+        }
+        match s.groups.get_mut(&group) {
+            Some(g) => {
+                if add {
+                    let c = g.parent != parent;
+                    g.parent = parent;
+                    c
+                } else if g.parent == parent {
+                    g.parent = 0;
+                    true
+                } else {
+                    false
+                }
+            }
+            None => false,
+        }
+    });
+    if changed {
+        queue_sysmsg(sysmsg_pair(
+            if add {
+                DPSYS_ADDGROUPTOGROUP
+            } else {
+                DPSYS_DELETEGROUPFROMGROUP
+            },
+            parent,
+            group,
+        ));
+    }
+}
+
+pub(crate) fn group_owner_of(group: u32) -> u32 {
+    with_session(|s| s.groups.get(&group).map(|g| g.owner).unwrap_or(0))
+}
+
+pub(crate) fn apply_remote_group_owner(group: u32, new_owner: u32) {
+    let old = with_session(|s| {
+        if s.state != SessionState::Hosting && s.state != SessionState::Joined {
+            return None;
+        }
+        s.groups.get_mut(&group).map(|g| {
+            let old = g.owner;
+            g.owner = new_owner;
+            old
+        })
+    });
+    if let Some(old_owner) = old {
+        if old_owner != new_owner {
+            let mut v = vec![0u8; 16];
+            put_u32(&mut v, 0, DPSYS_SETGROUPOWNER);
+            put_u32(&mut v, 4, group);
+            put_u32(&mut v, 8, new_owner);
+            put_u32(&mut v, 12, old_owner);
+            queue_sysmsg(v);
+        }
+    }
 }
 
 pub(crate) fn current_desc_blob() -> Option<Vec<u8>> {
@@ -2314,33 +3784,7 @@ pub(crate) fn current_desc_blob() -> Option<Vec<u8>> {
         ))
     })?;
     let (inst, app, sflags, maxp, cur, sname) = snap;
-    let mut blob = vec![0u8; 80 + sname.len() + 1];
-    let name_ptr = unsafe { blob.as_mut_ptr().add(80) };
-    let desc = DpSessionDesc2 {
-        dw_size: 80,
-        dw_flags: sflags,
-        guid_instance: inst,
-        guid_application: app,
-        dw_max_players: maxp,
-        dw_current_players: cur,
-        session_name: name_ptr,
-        password: std::ptr::null_mut(),
-        dw_reserved1: 0,
-        dw_reserved2: 0,
-        dw_user1: 0,
-        dw_user2: 0,
-        dw_user3: 0,
-        dw_user4: 0,
-    };
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            &desc as *const DpSessionDesc2 as *const u8,
-            blob.as_mut_ptr(),
-            core::mem::size_of::<DpSessionDesc2>(),
-        );
-        std::ptr::copy_nonoverlapping(sname.as_ptr(), name_ptr, sname.len());
-    }
-    Some(blob)
+    Some(build_desc_blob(&inst, &app, sflags, maxp, cur, &sname))
 }
 
 #[cfg(test)]
@@ -2380,6 +3824,13 @@ mod tests {
         let _g = session_test_guard();
         with_session(|s| s.reset(SessionState::Hosting));
         insert_player_with_id(1, "Host".to_string());
+        with_session(|s| {
+            if let Some(p) = s.players.get_mut(&1) {
+                p.local = true;
+            }
+            s.queue.clear();
+            s.queued_bytes = 0;
+        });
         let id = add_remote_player("Peer".to_string());
         assert!(id > 1);
         let addr: std::net::SocketAddr = "127.0.0.1:50099".parse().unwrap();
@@ -2423,7 +3874,7 @@ mod tests {
                 0x0000_0001, // DPOPEN_JOIN
             )
         };
-        assert_eq!(hr, hresults::DPERR_CONNECTIONLOST.0);
+        assert_eq!(hr, hresults::DPERR_NOSESSIONS.0);
         with_session(|s| {
             assert!(s.state == SessionState::Idle);
             assert!(s.players.is_empty());
@@ -2438,6 +3889,13 @@ mod tests {
         let _g = session_test_guard();
         with_session(|s| s.reset(SessionState::Hosting));
         insert_player_with_id(1, "Host".to_string());
+        with_session(|s| {
+            if let Some(p) = s.players.get_mut(&1) {
+                p.local = true;
+            }
+            s.queue.clear();
+            s.queued_bytes = 0;
+        });
         let text = b"hi\0";
         let mut buf = vec![0u8; 16];
         let pbytes = (text.as_ptr() as usize).to_le_bytes();
@@ -2455,13 +3913,15 @@ mod tests {
         };
         assert_eq!(hr, HResult::E_INVALIDARG.0);
         // dwSize covering the pointer field: accepted and queued.
+        // (Addressed to self: a broadcast from the only local
+        // player is not echoed back — B-02 delivery model.)
         let need = (8 + core::mem::size_of::<usize>()) as u32;
         buf[0..4].copy_from_slice(&need.to_le_bytes());
         let hr = unsafe {
             send_chat_message_impl(
                 std::ptr::null_mut(),
                 1,
-                0,
+                1,
                 0,
                 buf.as_mut_ptr() as *mut c_void,
             )
@@ -2479,6 +3939,13 @@ mod tests {
         let _g = session_test_guard();
         with_session(|s| s.reset(SessionState::Hosting));
         insert_player_with_id(1, "Host".to_string());
+        with_session(|s| {
+            if let Some(p) = s.players.get_mut(&1) {
+                p.local = true;
+            }
+            s.queue.clear();
+            s.queued_bytes = 0;
+        });
         let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         crate::transport::test_set_socket(sock);
         let big = vec![b'x'; crate::transport::MAX_REMOTE_DATA + 1];
@@ -2501,6 +3968,8 @@ mod tests {
                     data: Vec::new(),
                     flags: 0,
                     account: Vec::new(),
+                    local: false,
+                    event: 0,
                 },
             );
             assert_eq!(s.alloc_id_bounded(1), 0);
@@ -2570,12 +4039,30 @@ mod tests {
     fn get_caps_null_caps_reports_buffertoosmall() {
         // EV-050 corrected: oracle GetCaps(NULL, size_ptr) writes
         // 40 through the size pointer + DPERR_BUFFERTOOSMALL
-        // (EV-016/winetest slot14, 32-bit). With a null size
-        // pointer it must simply return the code without crashing.
-        // (An earlier draft of this test wrongly asserted no write
-        // at all — the Wine smoke slot14 check caught that.)
+        // (EV-016/winetest slot14, 32-bit).
+        // B-13: a plain flags value (0 or DPGETCAPS_GUARANTEED=1)
+        // is NOT a pointer — it must return INVALIDPARAMS instead
+        // of writing through address 0/1.
         let hr = unsafe { crate::get_caps_impl(std::ptr::null_mut(), std::ptr::null_mut(), 0) };
-        assert_eq!(hr, hresults::DPERR_BUFFERTOOSMALL.0);
+        assert_eq!(hr, hresults::DPERR_INVALIDPARAMS.0);
+        let hr = unsafe { crate::get_caps_impl(std::ptr::null_mut(), std::ptr::null_mut(), 1) };
+        assert_eq!(hr, hresults::DPERR_INVALIDPARAMS.0);
+        // Pointer-like flags (the oracle probe) still write 40.
+        // (32-bit only: on 64-bit hosts the truncated pointer
+        // would not be the stack slot.)
+        #[cfg(target_pointer_width = "32")]
+        {
+            let mut sz: u32 = 0;
+            let hr = unsafe {
+                crate::get_caps_impl(
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut sz as *mut u32 as u32,
+                )
+            };
+            assert_eq!(hr, hresults::DPERR_BUFFERTOOSMALL.0);
+            assert_eq!(sz, 40);
+        }
     }
 
     #[test]
@@ -2593,6 +4080,13 @@ mod tests {
         assert_eq!(hr, hresults::DPERR_INVALIDPLAYER.0);
         with_session(|s| s.reset(SessionState::Hosting));
         insert_player_with_id(1, "Host".to_string());
+        with_session(|s| {
+            if let Some(p) = s.players.get_mut(&1) {
+                p.local = true;
+            }
+            s.queue.clear();
+            s.queued_bytes = 0;
+        });
         let hr = unsafe {
             crate::get_player_address_impl(std::ptr::null_mut(), 1, std::ptr::null_mut(), &mut size)
         };
@@ -2625,6 +4119,13 @@ mod tests {
         assert_eq!(hr, hresults::DPERR_INVALIDPLAYER.0);
         with_session(|s| s.reset(SessionState::Hosting));
         insert_player_with_id(1, "Host".to_string());
+        with_session(|s| {
+            if let Some(p) = s.players.get_mut(&1) {
+                p.local = true;
+            }
+            s.queue.clear();
+            s.queued_bytes = 0;
+        });
         let hr = unsafe { crate::get_player_caps_impl(std::ptr::null_mut(), 1, &mut caps, 0) };
         assert_eq!(hr, HResult::E_INVALIDARG.0, "bad dwSize for real player");
         caps.dw_size = 40;
@@ -2697,6 +4198,8 @@ mod tests {
                     data: Vec::new(),
                     flags: 0,
                     account: Vec::new(),
+                    local: false,
+                    event: 0,
                 },
             );
         });
@@ -2757,6 +4260,8 @@ mod tests {
                     data: Vec::new(),
                     flags: 0,
                     account: Vec::new(),
+                    local: false,
+                    event: 0,
                 },
             );
         });
@@ -2794,6 +4299,14 @@ mod tests {
         // DPRECEIVE_PEEK (0x08) non-consuming fetch.
         with_session(|s| {
             s.reset(SessionState::Hosting);
+        });
+        insert_player_with_id(1, "Host".to_string());
+        with_session(|s| {
+            if let Some(p) = s.players.get_mut(&1) {
+                p.local = true;
+            }
+            s.queue.clear();
+            s.queued_bytes = 0;
         });
         enqueue_inbound(7, 1, 0, vec![1]);
         enqueue_inbound(9, 1, 0, vec![2, 2]);
@@ -2873,6 +4386,8 @@ mod tests {
                         data: Vec::new(),
                         flags: 0,
                         account: Vec::new(),
+                        local: false,
+                        event: 0,
                     },
                 );
             }
@@ -3023,6 +4538,8 @@ mod tests {
                     data: Vec::new(),
                     flags: 0,
                     account: Vec::new(),
+                    local: false,
+                    event: 0,
                 },
             );
             for (gid, parent) in [(10u32, 0u32), (11, 10), (12, 0)] {
@@ -3073,6 +4590,8 @@ mod tests {
                     data: Vec::new(),
                     flags: 0,
                     account: Vec::new(),
+                    local: false,
+                    event: 0,
                 },
             );
         });
@@ -3094,6 +4613,14 @@ mod tests {
         // residual; the sequential Close/Open path is covered here.)
         with_session(|s| {
             s.reset(SessionState::Hosting);
+        });
+        insert_player_with_id(1, "Host".to_string());
+        with_session(|s| {
+            if let Some(p) = s.players.get_mut(&1) {
+                p.local = true;
+            }
+            s.queue.clear();
+            s.queued_bytes = 0;
         });
         enqueue_inbound(2, 1, 0, vec![9, 9]);
         assert_eq!(with_session(|s| s.queue.len()), 1);
@@ -3118,11 +4645,27 @@ mod tests {
         // Receives could OOM the endpoint. Cap count + total bytes.
         let _g = session_test_guard();
         with_session(|s| s.reset(SessionState::Hosting));
+        insert_player_with_id(1, "Host".to_string());
+        with_session(|s| {
+            if let Some(p) = s.players.get_mut(&1) {
+                p.local = true;
+            }
+            s.queue.clear();
+            s.queued_bytes = 0;
+        });
         for _ in 0..(MAX_QUEUE_MSGS + 10) {
             enqueue_inbound(2, 0, 0, vec![1u8]);
         }
         assert_eq!(with_session(|s| s.queue.len()), MAX_QUEUE_MSGS);
         with_session(|s| s.reset(SessionState::Hosting));
+        insert_player_with_id(1, "Host".to_string());
+        with_session(|s| {
+            if let Some(p) = s.players.get_mut(&1) {
+                p.local = true;
+            }
+            s.queue.clear();
+            s.queued_bytes = 0;
+        });
         for _ in 0..40 {
             enqueue_inbound(2, 0, 0, vec![0u8; 2 * 1024 * 1024]);
         }
@@ -3139,12 +4682,552 @@ mod tests {
         let _g = session_test_guard();
         with_session(|s| s.reset(SessionState::Hosting));
         insert_player_with_id(1, "Host".to_string());
+        with_session(|s| {
+            if let Some(p) = s.players.get_mut(&1) {
+                p.local = true;
+            }
+            s.queue.clear();
+            s.queued_bytes = 0;
+        });
         for _ in 0..MAX_QUEUE_MSGS {
             enqueue_inbound(1, 1, 0, vec![1u8]);
         }
         let mut buf = [7u8; 4];
-        let (hr, _id) = send_impl_id(1, 1, 0, buf.as_mut_ptr() as *mut c_void, 4);
+        let (hr, _id) = send_impl_id(1, 1, 0, buf.as_mut_ptr() as *mut c_void, 4, 0);
         assert_eq!(hr, hresults::DPERR_QUEUEFULL.0);
+        with_session(|s| s.reset(SessionState::Idle));
+    }
+
+    // ---- Bug-hunt report (dplayx-bug-hunt-report.md) red tests ----
+    // Written first against the pre-fix code; each asserts the
+    // header-correct behaviour the report item demands.
+
+    fn bh_desc(flags: u32, max_players: u32) -> DpSessionDesc2 {
+        DpSessionDesc2 {
+            dw_size: 80,
+            dw_flags: flags,
+            guid_instance: Guid::new(0x1111_1111, 0x2222, 0x3333, [1, 2, 3, 4, 5, 6, 7, 8]),
+            guid_application: Guid::new(0x4444_4444, 0x5555, 0x6666, [8, 7, 6, 5, 4, 3, 2, 1]),
+            dw_max_players: max_players,
+            dw_current_players: 0,
+            session_name: std::ptr::null_mut(),
+            password: std::ptr::null_mut(),
+            dw_reserved1: 0,
+            dw_reserved2: 0,
+            dw_user1: 0,
+            dw_user2: 0,
+            dw_user3: 0,
+            dw_user4: 0,
+        }
+    }
+
+    #[test]
+    fn bh_open_create_stores_desc_flags() {
+        // B-04: Open stored the DPOPEN_* method flags (2) as the
+        // session dwFlags instead of DPSESSIONDESC2.dwFlags (0x44).
+        let _g = session_test_guard();
+        crate::transport::stop();
+        with_session(|s| s.reset(SessionState::Idle));
+        let desc = bh_desc(0x44, 8);
+        let hr = unsafe {
+            open_impl(
+                std::ptr::null_mut(),
+                &desc as *const DpSessionDesc2 as *mut c_void,
+                0x0000_0002,
+            )
+        };
+        assert_eq!(hr, HResult::S_OK.0);
+        assert_eq!(with_session(|s| s.flags), 0x44);
+        crate::transport::stop();
+        with_session(|s| s.reset(SessionState::Idle));
+    }
+
+    #[test]
+    fn bh_initialize_connection_accepts_enum_blob() {
+        // B-01: the EnumConnections blob is a DPADDRESS chunk list
+        // (first dword = DPAID_TotalSize GUID d1 0x1318f560), which
+        // read_blob_size rejected as an over-cap length.
+        let _g = session_test_guard();
+        with_session(|s| s.reset(SessionState::Idle));
+        let mut blob = connection_blob(&guids::DPSPGUID_TCPIP);
+        let hr = unsafe {
+            initialize_connection_impl(std::ptr::null_mut(), blob.as_mut_ptr() as *mut c_void, 0)
+        };
+        assert_eq!(hr, HResult::S_OK.0);
+        assert_eq!(with_session(|s| s.connection_blob.len()), 80);
+    }
+
+    #[test]
+    fn bh_cancel_priority_leaves_queue_alone() {
+        // B-08: CancelPriority(dwMinPriority, dwMaxPriority, flags)
+        // deleted the queued message whose ID equalled dwMinPriority.
+        let _g = session_test_guard();
+        with_session(|s| s.reset(SessionState::Hosting));
+        insert_player_with_id(1, "Host".to_string());
+        with_session(|s| {
+            if let Some(p) = s.players.get_mut(&1) {
+                p.local = true;
+            }
+            s.queue.clear();
+            s.queued_bytes = 0;
+        });
+        enqueue_inbound(1, 1, 0, b"x".to_vec());
+        assert_eq!(with_session(|s| s.queue.len()), 1);
+        let hr = unsafe { cancel_priority_impl(std::ptr::null_mut(), 1, 100, 0) };
+        assert_eq!(hr, HResult::S_OK.0);
+        assert_eq!(with_session(|s| s.queue.len()), 1);
+    }
+
+    #[test]
+    fn bh_enum_players_reports_player_type() {
+        // B-09: EnumPlayers callbacks got dwPlayerType 0 (GROUP).
+        let _g = session_test_guard();
+        with_session(|s| s.reset(SessionState::Hosting));
+        insert_player_with_id(1, "Host".to_string());
+        with_session(|s| {
+            if let Some(p) = s.players.get_mut(&1) {
+                p.local = true;
+            }
+            s.queue.clear();
+            s.queued_bytes = 0;
+        });
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static SEEN_TYPE: AtomicU32 = AtomicU32::new(999);
+        unsafe extern "system" fn cap_type(
+            _id: u32,
+            ty: u32,
+            _n: *const DpName,
+            _f: u32,
+            _c: *mut c_void,
+        ) -> i32 {
+            SEEN_TYPE.store(ty, Ordering::SeqCst);
+            1
+        }
+        let cb = cap_type as *const () as usize as *mut c_void;
+        let hr = unsafe {
+            enum_players_impl(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                cb,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(hr, HResult::S_OK.0);
+        assert_eq!(SEEN_TYPE.load(Ordering::SeqCst), 1); // DPPLAYERTYPE_PLAYER
+    }
+
+    #[test]
+    fn bh_create_player_keeps_lpdata() {
+        // B-10: CreatePlayer dropped lpData; GetPlayerData saw size 0.
+        let _g = session_test_guard();
+        with_session(|s| s.reset(SessionState::Hosting));
+        let mut id: u32 = 0;
+        let data = [9u8, 9, 9, 9];
+        let hr = unsafe {
+            create_player_impl(
+                std::ptr::null_mut(),
+                &mut id,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                data.as_ptr() as *mut c_void,
+                4,
+                0,
+            )
+        };
+        assert_eq!(hr, HResult::S_OK.0);
+        let mut sz: u32 = 4;
+        let mut out = [0u8; 4];
+        let hr = unsafe {
+            get_player_data_impl(
+                std::ptr::null_mut(),
+                id,
+                out.as_mut_ptr() as *mut c_void,
+                &mut sz,
+                0,
+            )
+        };
+        assert_eq!(hr, HResult::S_OK.0);
+        assert_eq!(out, data);
+    }
+
+    #[test]
+    fn bh_send_to_remote_player_not_echoed_locally() {
+        // B-02: a send addressed to a remote player was also queued
+        // into the sender's own inbound queue.
+        let _g = session_test_guard();
+        with_session(|s| s.reset(SessionState::Hosting));
+        insert_player_with_id(1, "Host".to_string());
+        with_session(|s| {
+            if let Some(p) = s.players.get_mut(&1) {
+                p.local = true;
+            }
+            s.queue.clear();
+            s.queued_bytes = 0;
+        });
+        insert_player_with_id(2, "Guest".to_string());
+        with_session(|s| {
+            s.queue.clear();
+            s.queued_bytes = 0;
+        });
+        let msg = b"secret-to-peer";
+        let hr = send_impl(1, 2, 0, msg.as_ptr() as *mut c_void, msg.len() as u32);
+        assert_eq!(hr, HResult::S_OK.0);
+        assert_eq!(with_session(|s| s.queue.len()), 0);
+    }
+
+    #[test]
+    fn bh_get_message_queue_reports_msgs_and_bytes() {
+        // B-15: header order is (lpdwNumMsgs, lpdwNumBytes); the code
+        // wrote the constant 65535 into NumMsgs and the count
+        // into NumBytes.
+        let _g = session_test_guard();
+        with_session(|s| s.reset(SessionState::Hosting));
+        insert_player_with_id(1, "Host".to_string());
+        with_session(|s| {
+            if let Some(p) = s.players.get_mut(&1) {
+                p.local = true;
+            }
+            s.queue.clear();
+            s.queued_bytes = 0;
+        });
+        enqueue_inbound(1, 1, 0, b"bye".to_vec());
+        let mut msgs: u32 = 0;
+        let mut bytes: u32 = 0;
+        let hr =
+            unsafe { get_message_queue_impl(std::ptr::null_mut(), 0, 0, 0, &mut msgs, &mut bytes) };
+        assert_eq!(hr, HResult::S_OK.0);
+        assert_eq!((msgs, bytes), (1, 3));
+    }
+
+    #[test]
+    fn bh_send_validates_from_and_to() {
+        // B-18: bogus sender/recipient returned S_OK.
+        let _g = session_test_guard();
+        with_session(|s| s.reset(SessionState::Hosting));
+        insert_player_with_id(1, "Host".to_string());
+        with_session(|s| {
+            if let Some(p) = s.players.get_mut(&1) {
+                p.local = true;
+            }
+            s.queue.clear();
+            s.queued_bytes = 0;
+        });
+        let byte = 1u8;
+        let hr = send_impl(99, 1, 0, &byte as *const u8 as *mut c_void, 1);
+        assert_eq!(hr, hresults::DPERR_INVALIDPLAYER.0);
+        let hr = send_impl(1, 99, 0, &byte as *const u8 as *mut c_void, 1);
+        assert_eq!(hr, hresults::DPERR_INVALIDPLAYER.0);
+    }
+
+    #[test]
+    fn bh_enum_sessions_sends_timedout_callback() {
+        // B-11: enumeration never ended with the
+        // (NULL, DPESC_TIMEDOUT) callback apps wait for.
+        let _g = session_test_guard();
+        with_session(|s| s.reset(SessionState::Hosting));
+        insert_player_with_id(1, "Host".to_string());
+        with_session(|s| {
+            if let Some(p) = s.players.get_mut(&1) {
+                p.local = true;
+            }
+            s.queue.clear();
+            s.queued_bytes = 0;
+        });
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static TIMEDOUT: AtomicBool = AtomicBool::new(false);
+        unsafe extern "system" fn cap_sess(
+            desc: *const DpSessionDesc2,
+            _to: *mut u32,
+            flags: u32,
+            _c: *mut c_void,
+        ) -> i32 {
+            if desc.is_null() && flags & 0x1 != 0 {
+                TIMEDOUT.store(true, Ordering::SeqCst);
+            }
+            1
+        }
+        let cb = cap_sess as *const () as usize as *mut c_void;
+        let hr = unsafe {
+            enum_sessions_impl(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+                cb,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(hr, HResult::S_OK.0);
+        assert!(TIMEDOUT.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn bh_open_join_unknown_instance_is_nosessions() {
+        // B-07/B-16: joining with no matching discovered session
+        // returned DPERR_CONNECTIONLOST after a 3 s wait.
+        let _g = session_test_guard();
+        crate::transport::stop();
+        with_session(|s| s.reset(SessionState::Idle));
+        let desc = bh_desc(0, 8);
+        let hr = unsafe {
+            open_impl(
+                std::ptr::null_mut(),
+                &desc as *const DpSessionDesc2 as *mut c_void,
+                0x0000_0001,
+            )
+        };
+        if hr != hresults::DPERR_NOSESSIONS.0 {
+            panic!("expected DPERR_NOSESSIONS, got {hr:#010x}");
+        }
+    }
+
+    #[test]
+    fn bh_send_chat_wraps_dpmsg_chat() {
+        // B-21: chat arrived as raw text; receivers expect a
+        // DPMSG_CHAT (dwType=DPSYS_CHAT 0x0109) wrapping DPCHAT.
+        let _g = session_test_guard();
+        with_session(|s| s.reset(SessionState::Hosting));
+        insert_player_with_id(1, "Host".to_string());
+        with_session(|s| {
+            if let Some(p) = s.players.get_mut(&1) {
+                p.local = true;
+            }
+            s.queue.clear();
+            s.queued_bytes = 0;
+        });
+        let text = b"hi chat\0";
+        let mut buf = vec![0u8; 32];
+        let pbytes = (text.as_ptr() as usize).to_le_bytes();
+        buf[8..8 + pbytes.len()].copy_from_slice(&pbytes);
+        let need = (8 + core::mem::size_of::<usize>()) as u32;
+        buf[0..4].copy_from_slice(&need.to_le_bytes());
+        let hr = unsafe {
+            send_chat_message_impl(
+                std::ptr::null_mut(),
+                1,
+                1,
+                0,
+                buf.as_mut_ptr() as *mut c_void,
+            )
+        };
+        assert_eq!(hr, HResult::S_OK.0);
+        let data = with_session(|s| s.queue.front().map(|m| m.data.clone()));
+        let data = data.expect("chat queued");
+        assert_eq!(&data[0..4], &0x0109u32.to_le_bytes()); // DPSYS_CHAT
+        assert!(data.len() >= 36 && &data[36..43] == b"hi chat");
+    }
+
+    #[test]
+    fn bh_group_connection_settings_deep_copies() {
+        // B-20: SetGroupConnectionSettings stored the caller's
+        // DPLCONNECTION shallowly — the desc/name/address pointers
+        // dangled once the caller freed or reused its buffers.
+        let _g = session_test_guard();
+        with_session(|s| {
+            s.reset(SessionState::Hosting);
+            s.groups.insert(
+                5,
+                GroupInfo {
+                    name: "G".to_string(),
+                    data: Vec::new(),
+                    parent: 0,
+                    members: std::collections::BTreeSet::new(),
+                    owner: 1,
+                    flags: 0,
+                    connection: Vec::new(),
+                },
+            );
+        });
+        let lay = conn_layout();
+        let ps = core::mem::size_of::<usize>();
+        let mut desc = vec![0u8; 96];
+        put_u32(&mut desc, 0, 80);
+        let mut sess_name = b"MySession\0".to_vec();
+        let mut sess_pass = b"secret\0".to_vec();
+        conn_put_ptr(&mut desc, 48, sess_name.as_ptr() as usize);
+        conn_put_ptr(&mut desc, 48 + ps, sess_pass.as_ptr() as usize);
+        let mut dpname = vec![0u8; lay.dpname_len];
+        put_u32(&mut dpname, 0, 16);
+        let mut short_n = b"Bob\0".to_vec();
+        let mut long_n = b"Bobby\0".to_vec();
+        conn_put_ptr(&mut dpname, 8, short_n.as_ptr() as usize);
+        conn_put_ptr(&mut dpname, 8 + ps, long_n.as_ptr() as usize);
+        let mut addr = b"ADDRBYTES".to_vec();
+        let mut conn = vec![0u8; lay.header_len];
+        put_u32(&mut conn, 0, lay.header_len as u32);
+        conn_put_ptr(&mut conn, lay.desc_field, desc.as_ptr() as usize);
+        conn_put_ptr(&mut conn, lay.name_field, dpname.as_ptr() as usize);
+        conn[lay.desc_field + ps + ps..lay.desc_field + ps + ps + 4]
+            .copy_from_slice(&7u32.to_le_bytes());
+        conn_put_ptr(&mut conn, lay.addr_field, addr.as_ptr() as usize);
+        put_u32(&mut conn, lay.addr_size_field, addr.len() as u32);
+        let hr = unsafe {
+            set_group_connection_settings_impl(
+                std::ptr::null_mut(),
+                0,
+                5,
+                conn.as_mut_ptr() as *mut c_void,
+            )
+        };
+        assert_eq!(hr, HResult::S_OK.0);
+        // Caller reuses/frees its buffers after Set.
+        sess_name.fill(b'X');
+        sess_pass.fill(b'X');
+        short_n.fill(b'X');
+        long_n.fill(b'X');
+        addr.fill(b'Y');
+        let mut sz: u32 = 0;
+        let hr = unsafe {
+            get_group_connection_settings_impl(
+                std::ptr::null_mut(),
+                0,
+                5,
+                std::ptr::null_mut(),
+                &mut sz,
+            )
+        };
+        assert_eq!(hr, hresults::DPERR_BUFFERTOOSMALL.0);
+        assert!(sz > 0);
+        let mut out = vec![0u8; sz as usize];
+        let hr = unsafe {
+            get_group_connection_settings_impl(
+                std::ptr::null_mut(),
+                0,
+                5,
+                out.as_mut_ptr() as *mut c_void,
+                &mut sz,
+            )
+        };
+        assert_eq!(hr, HResult::S_OK.0);
+        let base = out.as_ptr() as usize;
+        let desc_p = conn_read_ptr(&out, lay.desc_field);
+        assert!((base..base + out.len()).contains(&desc_p));
+        let desc_slice = unsafe { std::slice::from_raw_parts(desc_p as *const u8, 80) };
+        let nm = conn_read_ptr(desc_slice, 48) as *const u8;
+        let pw = conn_read_ptr(desc_slice, 48 + ps) as *const u8;
+        assert_eq!(
+            unsafe { conn_bounded_cstr(nm) }.as_deref(),
+            Some(b"MySession".as_slice())
+        );
+        assert_eq!(
+            unsafe { conn_bounded_cstr(pw) }.as_deref(),
+            Some(b"secret".as_slice())
+        );
+        let dp_p = conn_read_ptr(&out, lay.name_field);
+        let dp_slice = unsafe { std::slice::from_raw_parts(dp_p as *const u8, lay.dpname_len) };
+        let sh = conn_read_ptr(dp_slice, 8) as *const u8;
+        let lo = conn_read_ptr(dp_slice, 8 + ps) as *const u8;
+        assert_eq!(
+            unsafe { conn_bounded_cstr(sh) }.as_deref(),
+            Some(b"Bob".as_slice())
+        );
+        assert_eq!(
+            unsafe { conn_bounded_cstr(lo) }.as_deref(),
+            Some(b"Bobby".as_slice())
+        );
+        let ad_p = conn_read_ptr(&out, lay.addr_field);
+        let ad = unsafe { std::slice::from_raw_parts(ad_p as *const u8, 9) };
+        assert_eq!(ad, b"ADDRBYTES");
+    }
+
+    #[test]
+    fn bh_unicode_create_player_and_get_name_roundtrip() {
+        // B-06: a Unicode caller creating "Alice" was stored as
+        // "A" (UTF-16 buffer read as ANSI) through the ANSI vtable.
+        let _g = session_test_guard();
+        with_session(|s| s.reset(SessionState::Hosting));
+        let mut wide: Vec<u16> = "Alice".encode_utf16().chain(std::iter::once(0)).collect();
+        let mut dpname = DpName {
+            dw_size: 16,
+            dw_flags: 0,
+            short_name: wide.as_mut_ptr() as *mut u8,
+            long_name: std::ptr::null_mut(),
+        };
+        let mut id: u32 = 0;
+        let hr = unsafe {
+            crate::vtable4w::create_player_w(
+                std::ptr::null_mut(),
+                &mut id,
+                &mut dpname,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+                0,
+            )
+        };
+        assert_eq!(hr, HResult::S_OK.0);
+        assert_eq!(with_session(|s| s.players[&id].name.clone()), "Alice");
+        // Wide GetPlayerName writes UTF-16 short+long.
+        let mut sz: u32 = 0;
+        let hr = unsafe {
+            crate::vtable4w::get_player_name_w(
+                std::ptr::null_mut(),
+                id,
+                std::ptr::null_mut(),
+                &mut sz,
+            )
+        };
+        assert_eq!(hr, hresults::DPERR_BUFFERTOOSMALL.0);
+        let mut buf = vec![0u8; sz as usize];
+        let hr = unsafe {
+            crate::vtable4w::get_player_name_w(
+                std::ptr::null_mut(),
+                id,
+                buf.as_mut_ptr() as *mut c_void,
+                &mut sz,
+            )
+        };
+        assert_eq!(hr, HResult::S_OK.0);
+        let short_p = conn_read_ptr(&buf, 8) as *const u16;
+        let mut units = Vec::new();
+        for i in 0..16 {
+            let u = unsafe { *short_p.add(i) };
+            if u == 0 {
+                break;
+            }
+            units.push(u);
+        }
+        assert_eq!(String::from_utf16_lossy(&units), "Alice");
+    }
+
+    #[test]
+    fn bh_unicode_open_desc_name() {
+        // B-06: session names through Open were truncated the
+        // same way ("MySession" -> "M").
+        let _g = session_test_guard();
+        crate::transport::stop();
+        with_session(|s| s.reset(SessionState::Idle));
+        let mut wide: Vec<u16> = "MySession"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let desc = DpSessionDesc2 {
+            dw_size: 80,
+            dw_flags: 0,
+            guid_instance: Guid::new(0x1111_1111, 0x2222, 0x3333, [1, 2, 3, 4, 5, 6, 7, 8]),
+            guid_application: Guid::new(0x4444_4444, 0x5555, 0x6666, [8, 7, 6, 5, 4, 3, 2, 1]),
+            dw_max_players: 8,
+            dw_current_players: 0,
+            session_name: wide.as_mut_ptr() as *mut u8,
+            password: std::ptr::null_mut(),
+            dw_reserved1: 0,
+            dw_reserved2: 0,
+            dw_user1: 0,
+            dw_user2: 0,
+            dw_user3: 0,
+            dw_user4: 0,
+        };
+        let hr = unsafe {
+            crate::vtable4w::open_w(
+                std::ptr::null_mut(),
+                &desc as *const DpSessionDesc2 as *mut c_void,
+                0x0000_0002,
+            )
+        };
+        assert_eq!(hr, HResult::S_OK.0);
+        assert_eq!(with_session(|s| s.session_name.clone()), "MySession");
+        crate::transport::stop();
         with_session(|s| s.reset(SessionState::Idle));
     }
 }

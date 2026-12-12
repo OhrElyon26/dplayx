@@ -13,7 +13,7 @@
 
 use std::ffi::c_void;
 
-use com_runtime::{com_object_ptr, get_class_object, record_provider};
+use com_runtime::{com_object_ptr_w, get_class_object, record_provider};
 use dplay_types::{Guid, HResult, guids, hresults};
 use win32_abi::{catch_ffi, registry};
 
@@ -41,7 +41,12 @@ pub unsafe extern "system" fn DirectPlayCreate(
         if !guid.is_null() {
             record_provider(&*guid);
         }
-        *out = com_object_ptr();
+        // B-12.1: hand out a counted reference (was: uncounted, so
+        // DllCanUnloadNow reported S_OK under a live pointer).
+        // B-06: the create pointer is the Unicode/base identity
+        // (EV-053: QI(IID4) returns it; QI(IID4A) differs).
+        com_runtime::addref_count();
+        *out = com_object_ptr_w();
         HResult::S_OK.0
     })
 }
@@ -87,7 +92,7 @@ pub unsafe extern "system" fn DllRegisterServer() -> u32 {
         if registry::register_clsids() {
             HResult::S_OK.0
         } else {
-            hresults::DPERR_GENERIC.0
+            0x8004_0201 // SELFREG_E_CLASS (conventional self-register failure)
         }
     })
 }

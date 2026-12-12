@@ -36,7 +36,21 @@ const T_JOIN_ACK: u8 = 4;
 const T_MSG: u8 = 5;
 const T_LEAVE: u8 = 6;
 const T_NAME_UPDATE: u8 = 7;
+const T_JOIN_REJECT: u8 = 8;
+const T_HOST_CLOSED: u8 = 9;
+const T_PLAYER_DATA: u8 = 10;
+const T_GROUP_ADD: u8 = 11;
+const T_GROUP_DEL: u8 = 12;
+const T_GROUP_DATA: u8 = 13;
+const T_GROUP_NAME: u8 = 14;
+const T_GROUP_MEMBER: u8 = 15;
+const T_GROUP_PARENT: u8 = 16;
+const T_GROUP_OWNER: u8 = 17;
 const MAX_PACKET: usize = 65507;
+
+/// JOIN_REJECT reasons (B-16).
+pub const REJECT_WRONG_PASSWORD: u8 = 1;
+pub const REJECT_NO_NEW_PLAYERS: u8 = 2;
 
 #[derive(Debug, PartialEq)]
 pub enum Packet {
@@ -66,6 +80,48 @@ pub enum Packet {
     },
     Leave {
         id: u32,
+    },
+    JoinReject {
+        reason: u8,
+    },
+    HostClosed,
+    PlayerData {
+        id: u32,
+        data: Vec<u8>,
+    },
+    GroupAdd {
+        id: u32,
+        parent: u32,
+        owner: u32,
+        flags: u32,
+        name: Vec<u8>,
+        data: Vec<u8>,
+    },
+    GroupDel {
+        id: u32,
+    },
+    GroupData {
+        id: u32,
+        data: Vec<u8>,
+    },
+    GroupName {
+        id: u32,
+        name: Vec<u8>,
+    },
+    GroupMember {
+        group: u32,
+        player: u32,
+        add: bool,
+    },
+    GroupParent {
+        parent: u32,
+        group: u32,
+        add: bool,
+    },
+    GroupOwner {
+        group: u32,
+        new_owner: u32,
+        old_owner: u32,
     },
 }
 
@@ -117,8 +173,21 @@ pub fn encode_join_pw(name: &[u8], password: &[u8]) -> Vec<u8> {
 
 /// Host-side password gate (EV-041): an empty session password
 /// means open session; otherwise the offered password must match.
+/// B-28: constant-time content compare (length mismatch still
+/// short-circuits the fold result, but secret bytes are never
+/// compared with an early exit).
 fn join_password_ok(expected: &[u8], offered: &[u8]) -> bool {
-    expected.is_empty() || expected == offered
+    if expected.is_empty() {
+        return true;
+    }
+    if expected.len() != offered.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (a, b) in expected.iter().zip(offered.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
 }
 
 pub fn encode_join_ack(id: u32, roster: &[(u32, &[u8])]) -> Vec<u8> {
@@ -157,6 +226,118 @@ pub fn encode_leave(id: u32) -> Vec<u8> {
     let mut v = header(T_LEAVE);
     v.extend_from_slice(&id.to_le_bytes());
     v
+}
+
+pub fn encode_join_reject(reason: u8) -> Vec<u8> {
+    let mut v = header(T_JOIN_REJECT);
+    v.push(reason);
+    v
+}
+
+pub fn encode_host_closed() -> Vec<u8> {
+    header(T_HOST_CLOSED)
+}
+
+pub fn encode_player_data(id: u32, data: &[u8]) -> Vec<u8> {
+    let mut v = header(T_PLAYER_DATA);
+    v.extend_from_slice(&id.to_le_bytes());
+    v.extend_from_slice(data);
+    v
+}
+
+fn put_len_bytes(v: &mut Vec<u8>, bytes: &[u8]) {
+    let bytes = capped(bytes);
+    v.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+    v.extend_from_slice(bytes);
+}
+
+pub fn encode_group_add(
+    id: u32,
+    parent: u32,
+    owner: u32,
+    flags: u32,
+    name: &[u8],
+    data: &[u8],
+) -> Vec<u8> {
+    let mut v = header(T_GROUP_ADD);
+    v.extend_from_slice(&id.to_le_bytes());
+    v.extend_from_slice(&parent.to_le_bytes());
+    v.extend_from_slice(&owner.to_le_bytes());
+    v.extend_from_slice(&flags.to_le_bytes());
+    put_len_bytes(&mut v, name);
+    put_len_bytes(&mut v, data);
+    v
+}
+
+pub fn encode_group_del(id: u32) -> Vec<u8> {
+    let mut v = header(T_GROUP_DEL);
+    v.extend_from_slice(&id.to_le_bytes());
+    v
+}
+
+pub fn encode_group_data(id: u32, data: &[u8]) -> Vec<u8> {
+    let mut v = header(T_GROUP_DATA);
+    v.extend_from_slice(&id.to_le_bytes());
+    v.extend_from_slice(data);
+    v
+}
+
+pub fn encode_group_name(id: u32, name: &[u8]) -> Vec<u8> {
+    let mut v = header(T_GROUP_NAME);
+    v.extend_from_slice(&id.to_le_bytes());
+    put_len_bytes(&mut v, name);
+    v
+}
+
+pub fn encode_group_member(group: u32, player: u32, add: bool) -> Vec<u8> {
+    let mut v = header(T_GROUP_MEMBER);
+    v.extend_from_slice(&group.to_le_bytes());
+    v.extend_from_slice(&player.to_le_bytes());
+    v.push(if add { 1 } else { 0 });
+    v
+}
+
+pub fn encode_group_parent(parent: u32, group: u32, add: bool) -> Vec<u8> {
+    let mut v = header(T_GROUP_PARENT);
+    v.extend_from_slice(&parent.to_le_bytes());
+    v.extend_from_slice(&group.to_le_bytes());
+    v.push(if add { 1 } else { 0 });
+    v
+}
+
+pub fn encode_group_owner(group: u32, new_owner: u32, old_owner: u32) -> Vec<u8> {
+    let mut v = header(T_GROUP_OWNER);
+    v.extend_from_slice(&group.to_le_bytes());
+    v.extend_from_slice(&new_owner.to_le_bytes());
+    v.extend_from_slice(&old_owner.to_le_bytes());
+    v
+}
+
+/// Read a u16-length-prefixed field at `off`; (bytes, next_off).
+fn read_len_bytes(p: &[u8], off: usize) -> Option<(Vec<u8>, usize)> {
+    if p.len() < off.checked_add(2)? {
+        return None;
+    }
+    let n = u16::from_le_bytes([p[off], p[off + 1]]) as usize;
+    let start = off.checked_add(2)?;
+    let end = start.checked_add(n)?;
+    if p.len() < end {
+        return None;
+    }
+    Some((p[start..end].to_vec(), end))
+}
+
+fn read_u32_at(p: &[u8], off: usize) -> Option<u32> {
+    let end = off.checked_add(4)?;
+    if p.len() < end {
+        return None;
+    }
+    Some(u32::from_le_bytes([
+        p[off],
+        p[off + 1],
+        p[off + 2],
+        p[off + 3],
+    ]))
 }
 
 pub fn decode(bytes: &[u8]) -> Option<Packet> {
@@ -260,6 +441,81 @@ pub fn decode(bytes: &[u8]) -> Option<Packet> {
                 id: u32::from_le_bytes([p[0], p[1], p[2], p[3]]),
             })
         }
+        T_JOIN_REJECT => {
+            if p.len() < 1 {
+                return None;
+            }
+            Some(Packet::JoinReject { reason: p[0] })
+        }
+        T_HOST_CLOSED => Some(Packet::HostClosed),
+        T_PLAYER_DATA => {
+            let id = read_u32_at(p, 0)?;
+            Some(Packet::PlayerData {
+                id,
+                data: p[4..].to_vec(),
+            })
+        }
+        T_GROUP_ADD => {
+            let id = read_u32_at(p, 0)?;
+            let parent = read_u32_at(p, 4)?;
+            let owner = read_u32_at(p, 8)?;
+            let flags = read_u32_at(p, 12)?;
+            let (name, off) = read_len_bytes(p, 16)?;
+            let (data, _) = read_len_bytes(p, off)?;
+            Some(Packet::GroupAdd {
+                id,
+                parent,
+                owner,
+                flags,
+                name,
+                data,
+            })
+        }
+        T_GROUP_DEL => Some(Packet::GroupDel {
+            id: read_u32_at(p, 0)?,
+        }),
+        T_GROUP_DATA => {
+            let id = read_u32_at(p, 0)?;
+            Some(Packet::GroupData {
+                id,
+                data: p[4..].to_vec(),
+            })
+        }
+        T_GROUP_NAME => {
+            let id = read_u32_at(p, 0)?;
+            let (name, _) = read_len_bytes(p, 4)?;
+            Some(Packet::GroupName { id, name })
+        }
+        T_GROUP_MEMBER => {
+            if p.len() < 9 {
+                return None;
+            }
+            Some(Packet::GroupMember {
+                group: read_u32_at(p, 0)?,
+                player: read_u32_at(p, 4)?,
+                add: p[8] != 0,
+            })
+        }
+        T_GROUP_PARENT => {
+            if p.len() < 9 {
+                return None;
+            }
+            Some(Packet::GroupParent {
+                parent: read_u32_at(p, 0)?,
+                group: read_u32_at(p, 4)?,
+                add: p[8] != 0,
+            })
+        }
+        T_GROUP_OWNER => {
+            if p.len() < 12 {
+                return None;
+            }
+            Some(Packet::GroupOwner {
+                group: read_u32_at(p, 0)?,
+                new_owner: read_u32_at(p, 4)?,
+                old_owner: read_u32_at(p, 8)?,
+            })
+        }
         _ => None,
     }
 }
@@ -269,6 +525,10 @@ pub fn decode(bytes: &[u8]) -> Option<Packet> {
 struct TransportInner {
     socket: Option<UdpSocket>,
     host_addr: Option<SocketAddr>,
+    /// B-07: discovery responders keyed by session instance GUID
+    /// (DPSESSIONDESC2.guidInstance at blob offset 8), so Open(JOIN)
+    /// joins the session the application actually selected.
+    discovered: HashMap<[u8; 16], SocketAddr>,
     peers: HashMap<u32, SocketAddr>,
     join_password: Vec<u8>,
 }
@@ -292,6 +552,7 @@ fn lock() -> MutexGuard<'static, TransportInner> {
             Mutex::new(TransportInner {
                 socket: None,
                 host_addr: None,
+                discovered: HashMap::new(),
                 peers: HashMap::new(),
                 join_password: Vec::new(),
             })
@@ -348,7 +609,21 @@ fn msg_packet(from: u32, to: u32, flags: u32, data: &[u8]) -> Option<Vec<u8>> {
 /// running or bind fails (caller proceeds local-only, documented).
 pub fn start_host() -> bool {
     if HOST_RUNNING.swap(true, Ordering::SeqCst) {
-        return true;
+        // B-28: already-flagged-running with no socket (worker died
+        // or a previous start failed midway) must not report
+        // success — fall through and bind for real.
+        if lock().socket.is_some() {
+            return true;
+        }
+        HOST_RUNNING.store(true, Ordering::SeqCst);
+    }
+    // B-24: a stale discovered host from an earlier EnumSessions
+    // must never leak into this hosting session (targeted_route /
+    // announce_name would otherwise relay to it).
+    {
+        let mut g = lock();
+        g.host_addr = None;
+        g.discovered.clear();
     }
     // Retry briefly: a previous listener thread may still be releasing
     // the port after Close (stop is asynchronous, EV-030).
@@ -387,10 +662,27 @@ pub fn start_host() -> bool {
 
 fn host_loop(sock: UdpSocket, my_gen: u64) {
     let mut buf = vec![0u8; MAX_PACKET];
+    // B-28: ANNOUNCE rate limit per source (DISCOVER is smaller
+    // than ANNOUNCE and its source is spoofable).
+    let mut last_announce: HashMap<SocketAddr, Instant> = HashMap::new();
     while host_gen_current(my_gen, HOST_GENERATION.load(Ordering::SeqCst)) {
         let (n, addr) = match sock.recv_from(&mut buf) {
             Ok(v) => v,
-            Err(_) => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            // B-28: a persistent recv error must not busy-spin.
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
         };
         let Some(packet) = decode(&buf[..n]) else {
             continue;
@@ -399,8 +691,15 @@ fn host_loop(sock: UdpSocket, my_gen: u64) {
             Packet::Discover { app }
                 if discover_matches(&app, &super::session::application_guid()) =>
             {
-                if let Some(blob) = super::session::current_desc_blob() {
-                    let _ = sock.send_to(&encode_announce(&blob), addr);
+                let now = Instant::now();
+                let limited = last_announce
+                    .get(&addr)
+                    .is_some_and(|t| now.duration_since(*t) < Duration::from_millis(500));
+                if !limited {
+                    last_announce.insert(addr, now);
+                    if let Some(blob) = super::session::current_desc_blob() {
+                        let _ = sock.send_to(&encode_announce(&blob), addr);
+                    }
                 }
             }
             Packet::Join { name, password } => {
@@ -409,7 +708,10 @@ fn host_loop(sock: UdpSocket, my_gen: u64) {
                 // (no player, no ACK). Checked before the re-JOIN
                 // peer lookup so a forged packet cannot disturb an
                 // existing peer either.
+                // B-16: reject explicitly so the client gets
+                // DPERR_INVALIDPASSWORD immediately, not a timeout.
                 if !join_password_ok(&super::session::session_password(), &password) {
+                    let _ = sock.send_to(&encode_join_reject(REJECT_WRONG_PASSWORD), addr);
                     continue;
                 }
                 // Re-JOIN from the same address reuses its player ID
@@ -422,7 +724,7 @@ fn host_loop(sock: UdpSocket, my_gen: u64) {
                 let id = match existing {
                     Some(id) => id,
                     None => {
-                        let pname = String::from_utf8_lossy(&name).into_owned();
+                        let pname = win32_abi::ansi_decode(&name);
                         let id = super::session::add_remote_player(pname);
                         if id != 0 {
                             lock().peers.insert(id, addr);
@@ -434,11 +736,26 @@ fn host_loop(sock: UdpSocket, my_gen: u64) {
                     // Roster includes host + all peers (bug 1.2 fix).
                     let roster: Vec<(u32, Vec<u8>)> = super::session::player_roster()
                         .into_iter()
-                        .map(|(pid, n)| (pid, n.into_bytes()))
+                        .map(|(pid, n)| (pid, win32_abi::ansi_encode(&n)))
                         .collect();
                     let refs: Vec<(u32, &[u8])> =
                         roster.iter().map(|(pid, n)| (*pid, n.as_slice())).collect();
                     let _ = sock.send_to(&encode_join_ack(id, &refs), addr);
+                    // B-05: tell existing peers about the new player
+                    // (NAME_UPDATE inserts them on the peers' side).
+                    if existing.is_none() {
+                        if let Some((_, pname)) = super::session::player_roster()
+                            .iter()
+                            .find(|(pid, _)| *pid == id)
+                            .map(|(pid, n)| (*pid, n.clone()))
+                        {
+                            let pkt = encode_name_update(id, &win32_abi::ansi_encode(&pname));
+                            fanout_to_peers(&pkt, Some(addr));
+                        }
+                    }
+                } else {
+                    // B-16: full session / no new players.
+                    let _ = sock.send_to(&encode_join_reject(REJECT_NO_NEW_PLAYERS), addr);
                 }
             }
             Packet::Msg {
@@ -484,7 +801,9 @@ fn host_loop(sock: UdpSocket, my_gen: u64) {
                     resolve_sender(&g.peers, addr)
                 };
                 if let Some(pid) = sender {
-                    super::session::rename_player(pid, String::from_utf8_lossy(&name).into_owned());
+                    super::session::rename_player(pid, win32_abi::ansi_decode(&name));
+                    // B-05: relay the rename to all other peers.
+                    fanout_to_peers(&encode_name_update(pid, &name), Some(addr));
                 }
             }
             Packet::Leave { id: _claimed_id } => {
@@ -502,11 +821,138 @@ fn host_loop(sock: UdpSocket, my_gen: u64) {
                 if let Some(target) = target {
                     super::session::remove_player(target);
                     lock().peers.remove(&target);
+                    // B-05: peers drop the player too.
+                    fanout_to_peers(&encode_leave(target), Some(addr));
+                }
+            }
+            // B-05 replication packets: sender-resolved apply + relay.
+            Packet::PlayerData { id: _claimed, data } => {
+                if let Some(pid) = sender_id(&addr) {
+                    super::session::apply_remote_player_data(pid, data.clone());
+                    fanout_to_peers(&encode_player_data(pid, &data), Some(addr));
+                }
+            }
+            Packet::GroupAdd {
+                id,
+                parent,
+                owner,
+                flags,
+                name,
+                data,
+            } => {
+                if sender_id(&addr).is_some() {
+                    super::session::insert_group_with_id(
+                        id,
+                        parent,
+                        owner,
+                        flags,
+                        win32_abi::ansi_decode(&name),
+                        data.clone(),
+                    );
+                    fanout_to_peers(
+                        &encode_group_add(id, parent, owner, flags, &name, &data),
+                        Some(addr),
+                    );
+                }
+            }
+            Packet::GroupDel { id } => {
+                if sender_id(&addr).is_some() {
+                    super::session::remove_group_remote(id);
+                    fanout_to_peers(&encode_group_del(id), Some(addr));
+                }
+            }
+            Packet::GroupData { id, data } => {
+                if sender_id(&addr).is_some() {
+                    super::session::apply_remote_group_data(id, data.clone());
+                    fanout_to_peers(&encode_group_data(id, &data), Some(addr));
+                }
+            }
+            Packet::GroupName { id, name } => {
+                if sender_id(&addr).is_some() {
+                    super::session::apply_remote_group_name(id, win32_abi::ansi_decode(&name));
+                    fanout_to_peers(&encode_group_name(id, &name), Some(addr));
+                }
+            }
+            Packet::GroupMember { group, player, add } => {
+                if sender_id(&addr).is_some() {
+                    super::session::apply_remote_group_member(group, player, add);
+                    fanout_to_peers(&encode_group_member(group, player, add), Some(addr));
+                }
+            }
+            Packet::GroupParent { parent, group, add } => {
+                if sender_id(&addr).is_some() {
+                    super::session::apply_remote_group_parent(parent, group, add);
+                    fanout_to_peers(&encode_group_parent(parent, group, add), Some(addr));
+                }
+            }
+            Packet::GroupOwner {
+                group,
+                new_owner,
+                old_owner: _,
+            } => {
+                if sender_id(&addr).is_some() {
+                    super::session::apply_remote_group_owner(group, new_owner);
+                    fanout_to_peers(
+                        &encode_group_owner(
+                            group,
+                            new_owner,
+                            super::session::group_owner_of(group),
+                        ),
+                        Some(addr),
+                    );
                 }
             }
             _ => {}
         }
     }
+}
+
+fn sender_id(addr: &SocketAddr) -> Option<u32> {
+    let g = lock();
+    resolve_sender(&g.peers, *addr)
+}
+
+/// Outcome of a client JOIN attempt (B-16: distinct DPERR codes
+/// instead of one 3-second timeout -> CONNECTIONLOST).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinOutcome {
+    Joined,
+    WrongPassword,
+    NoNewPlayers,
+    NoSessions,
+    Lost,
+}
+
+/// B-07 join-target resolution: a nonzero instance GUID must match
+/// a discovered session when discovery results exist; a zero GUID
+/// (or no discovery results) falls back to the first responder.
+fn resolve_join_target(
+    instance: &Guid,
+    discovered: &HashMap<[u8; 16], SocketAddr>,
+    first_host: Option<SocketAddr>,
+) -> Result<SocketAddr, JoinOutcome> {
+    if *instance != Guid::ZERO {
+        if let Some(addr) = discovered.get(&win32_abi::guid_bytes(instance)) {
+            return Ok(*addr);
+        }
+        if !discovered.is_empty() {
+            return Err(JoinOutcome::NoSessions);
+        }
+    }
+    first_host.ok_or(JoinOutcome::NoSessions)
+}
+
+/// Reset client transport state after a failed Open (B-16): the
+/// socket, discovered host and join password must not leak into
+/// the next session (transport_active()/DllCanUnloadNow pinning).
+pub fn reset_transport_state() {
+    HOST_RUNNING.store(false, Ordering::SeqCst);
+    let mut g = lock();
+    g.socket = None;
+    g.host_addr = None;
+    g.discovered.clear();
+    g.peers.clear();
+    g.join_password.clear();
 }
 
 /// Forget a peer address mapping (DestroyPlayer, EV-039): without
@@ -550,8 +996,21 @@ pub fn stop() {
     // loop check instead of serving the next session's socket.
     HOST_GENERATION.fetch_add(1, Ordering::SeqCst);
     // Notify the host we left (bugs 1.8/2.4 fix) before dropping state.
+    // B-17: leave_id() now returns the host-assigned ID even before
+    // CreatePlayer, so LEAVE is sent whenever Joined.
     let leave_id = super::session::leave_id();
+    let hosting = super::session::is_hosting();
     let mut g = lock();
+    // B-17: hosting Close tells peers so they can surface
+    // DPMSG_SESSIONLOST instead of sending to a dead host.
+    if hosting {
+        if let Some(sock) = g.socket.as_ref() {
+            let pkt = encode_host_closed();
+            for addr in g.peers.values() {
+                let _ = sock.send_to(&pkt, *addr);
+            }
+        }
+    }
     match (leave_id, g.socket.as_ref(), g.host_addr) {
         (id, Some(sock), Some(host)) if id != 0 => {
             let _ = sock.send_to(&encode_leave(id), host);
@@ -560,17 +1019,20 @@ pub fn stop() {
     }
     g.socket = None;
     g.host_addr = None;
+    g.discovered.clear();
     g.peers.clear();
     g.join_password.clear();
 }
 
-/// Client join (Open JOIN): send JOIN to discovered host, await ACK.
-/// Returns false when no host was discovered or no ACK arrives.
-pub fn join_host() -> bool {
+/// Client join (Open JOIN): send JOIN to the session instance the
+/// app picked (B-07), await ACK. Distinct outcomes map to distinct
+/// DPERR codes in open_impl (B-16) instead of one 3 s timeout.
+pub fn join_host(instance: &Guid) -> JoinOutcome {
     let (host_addr, sock_clone, join_pw) = {
         let mut g = lock();
-        let Some(host) = g.host_addr else {
-            return false;
+        let host = match resolve_join_target(instance, &g.discovered, g.host_addr) {
+            Ok(h) => h,
+            Err(e) => return e,
         };
         if g.socket.is_none() {
             match UdpSocket::bind(("0.0.0.0", 0)) {
@@ -578,56 +1040,84 @@ pub fn join_host() -> bool {
                     let _ = s.set_read_timeout(Some(Duration::from_millis(250)));
                     g.socket = Some(s);
                 }
-                Err(_) => return false,
+                Err(_) => return JoinOutcome::Lost,
+            }
+        } else {
+            // B-28: a pre-existing socket may carry poll_inbound's
+            // 1 ms timeout; restore the join wait cadence.
+            if let Some(s) = g.socket.as_ref() {
+                let _ = s.set_read_timeout(Some(Duration::from_millis(250)));
             }
         }
+        g.host_addr = Some(host);
         let clone = g.socket.as_ref().unwrap().try_clone().ok();
         (host, clone, g.join_password.clone())
     };
-    let Some(sock) = sock_clone else { return false };
+    let Some(sock) = sock_clone else {
+        return JoinOutcome::Lost;
+    };
     if sock
         .send_to(&encode_join_pw(b"Guest", &join_pw), host_addr)
         .is_err()
     {
-        return false;
+        return JoinOutcome::Lost;
     }
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut buf = vec![0u8; MAX_PACKET];
     while Instant::now() < deadline {
         match sock.recv_from(&mut buf) {
             Ok((n, src)) => {
-                // Only the discovered host may ACK our JOIN; a forged
+                // Only the chosen host may ACK our JOIN; a forged
                 // JOIN_ACK from any other sender is ignored (hunt
                 // 2026-12-12, same source check as poll_inbound).
                 if src != host_addr {
                     continue;
                 }
-                if let Some(Packet::JoinAck { id: ack_id, roster }) = decode(&buf[..n]) {
-                    // Learn host (+ existing peers) names/IDs (bug 1.2).
-                    // Skip our own roster entry: CreatePlayer allocates
-                    // that same ID locally next, then announces its name.
-                    for (pid, pname) in roster {
-                        if pid == ack_id {
+                match decode(&buf[..n]) {
+                    Some(Packet::JoinAck { id: ack_id, roster }) => {
+                        if ack_id == 0 {
                             continue;
                         }
-                        super::session::insert_player_with_id(
-                            pid,
-                            String::from_utf8_lossy(&pname).into_owned(),
-                        );
+                        // Learn host (+ existing peers) names/IDs
+                        // (bug 1.2). Skip our own roster entry:
+                        // CreatePlayer claims the assigned ID (B-03).
+                        for (pid, pname) in roster {
+                            if pid == ack_id {
+                                continue;
+                            }
+                            super::session::insert_player_with_id(
+                                pid,
+                                win32_abi::ansi_decode(&pname),
+                            );
+                        }
+                        lock().peers.insert(1, host_addr);
+                        super::session::set_assigned_id(ack_id);
+                        return JoinOutcome::Joined;
                     }
-                    lock().peers.insert(1, host_addr);
-                    return true;
+                    Some(Packet::JoinReject { reason }) => {
+                        return match reason {
+                            REJECT_WRONG_PASSWORD => JoinOutcome::WrongPassword,
+                            REJECT_NO_NEW_PLAYERS => JoinOutcome::NoNewPlayers,
+                            _ => JoinOutcome::Lost,
+                        };
+                    }
+                    _ => continue,
                 }
             }
-            Err(_) => continue,
+            // B-28: don't busy-spin on a persistent recv error
+            // while waiting out the join deadline.
+            Err(_) => std::thread::sleep(Duration::from_millis(10)),
         }
     }
-    false
+    JoinOutcome::Lost
 }
 
 /// Broadcast discovery; returns (addr, desc-blob) responders and records
 /// the first responder as the join target.
 pub fn discover(timeout_ms: u32, app_filter: Option<Guid>) -> Vec<(SocketAddr, Vec<u8>)> {
+    // B-07: responders are keyed by session instance GUID; a fresh
+    // enumeration replaces the previous map (no stale join targets).
+    lock().discovered.clear();
     let budget = if timeout_ms == 0 {
         2000
     } else {
@@ -665,6 +1155,12 @@ pub fn discover(timeout_ms: u32, app_filter: Option<Guid>) -> Vec<(SocketAddr, V
         }
         if out.iter().any(|(a, _)| *a == addr) {
             continue;
+        }
+        // B-07: guidInstance is at offset 8 in DPSESSIONDESC2.
+        if blob.len() >= 24 {
+            let mut key = [0u8; 16];
+            key.copy_from_slice(&blob[8..24]);
+            lock().discovered.insert(key, addr);
         }
         out.push((addr, blob));
         // EV-055: cap distinct responders (spoofed-source flood
@@ -727,9 +1223,41 @@ pub fn announce_name(id: u32, name: &str) {
     }
 }
 
-/// Drain pending client-side packets into the local inbound queue.
+/// B-05 replication channel: hosting endpoints fan a packet out to
+/// all peers; joined endpoints send it to the host (which applies
+/// and relays). No-op without an active transport role.
+pub fn replicate(packet: Vec<u8>) {
+    let g = lock();
+    let Some(sock) = g.socket.as_ref() else {
+        return;
+    };
+    if super::session::is_hosting() {
+        for addr in g.peers.values() {
+            let _ = sock.send_to(&packet, *addr);
+        }
+    } else if let Some(host) = g.host_addr {
+        let _ = sock.send_to(&packet, host);
+    }
+}
+
+/// Send a packet to every joined peer except `except` (host relay
+/// fan-out for intercepted peer packets).
+pub fn fanout_to_peers(packet: &[u8], except: Option<SocketAddr>) {
+    let g = lock();
+    let Some(sock) = g.socket.as_ref() else {
+        return;
+    };
+    for addr in g.peers.values() {
+        if Some(*addr) != except {
+            let _ = sock.send_to(packet, *addr);
+        }
+    }
+}
+
+/// Drain pending client-side packets into local session state
+/// (messages, replication, session-lost — B-05/B-17).
 pub fn poll_inbound() {
-    let mut pending: Vec<(u32, u32, u32, Vec<u8>)> = Vec::new();
+    let mut pending: Vec<Packet> = Vec::new();
     {
         let g = lock();
         let Some(sock) = g.socket.as_ref() else {
@@ -750,22 +1278,59 @@ pub fn poll_inbound() {
                     if !source_allowed(src, expected_host) {
                         continue;
                     }
-                    if let Some(Packet::Msg {
-                        from,
-                        to,
-                        flags,
-                        data,
-                    }) = decode(&buf[..n])
-                    {
-                        pending.push((from, to, flags, data));
+                    if let Some(packet) = decode(&buf[..n]) {
+                        pending.push(packet);
                     }
                 }
                 Err(_) => break,
             }
         }
     }
-    for (from, to, flags, data) in pending {
-        super::session::enqueue_inbound(from, to, flags, data);
+    for packet in pending {
+        match packet {
+            Packet::Msg {
+                from,
+                to,
+                flags,
+                data,
+            } => super::session::enqueue_inbound(from, to, flags, data),
+            Packet::NameUpdate { id, name } => {
+                super::session::insert_player_with_id(id, win32_abi::ansi_decode(&name))
+            }
+            Packet::Leave { id } => super::session::remove_player(id),
+            Packet::PlayerData { id, data } => super::session::apply_remote_player_data(id, data),
+            Packet::GroupAdd {
+                id,
+                parent,
+                owner,
+                flags,
+                name,
+                data,
+            } => super::session::insert_group_with_id(
+                id,
+                parent,
+                owner,
+                flags,
+                win32_abi::ansi_decode(&name),
+                data,
+            ),
+            Packet::GroupDel { id } => super::session::remove_group_remote(id),
+            Packet::GroupData { id, data } => super::session::apply_remote_group_data(id, data),
+            Packet::GroupName { id, name } => {
+                super::session::apply_remote_group_name(id, win32_abi::ansi_decode(&name))
+            }
+            Packet::GroupMember { group, player, add } => {
+                super::session::apply_remote_group_member(group, player, add)
+            }
+            Packet::GroupParent { parent, group, add } => {
+                super::session::apply_remote_group_parent(parent, group, add)
+            }
+            Packet::GroupOwner {
+                group, new_owner, ..
+            } => super::session::apply_remote_group_owner(group, new_owner),
+            Packet::HostClosed => super::session::note_session_lost(),
+            _ => {}
+        }
     }
 }
 

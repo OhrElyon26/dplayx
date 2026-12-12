@@ -1,5 +1,6 @@
 use std::ffi::CString;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
 
 unsafe extern "system" {
     fn LoadLibraryA(name: *const u8) -> *mut u8;
@@ -50,22 +51,37 @@ unsafe fn slot<T>(obj: *mut u8, idx: usize) -> T {
 
 static ENUM_COUNT: AtomicU32 = AtomicU32::new(0);
 static ENUM_LAST_ID: AtomicU32 = AtomicU32::new(0);
+static ENUM_LAST_TYPE: AtomicU32 = AtomicU32::new(999);
+static ENUM_LAST_FLAGS: AtomicU32 = AtomicU32::new(999);
 static CONN_COUNT: AtomicU32 = AtomicU32::new(0);
 static CONN_FIRST_D1: AtomicU32 = AtomicU32::new(0);
 static CONN_LAST_SIZE: AtomicU32 = AtomicU32::new(0);
 static ADDR_COUNT: AtomicU32 = AtomicU32::new(0);
+// B-29: last EnumConnections blob, kept verbatim for the
+// InitializeConnection round-trip below (previously a synthetic
+// dwSize-prefixed buffer hid the DPADDRESS chunk-list rejection).
+static CONN_BLOB: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
-unsafe extern "system" fn enum_players_cb(id: u32, _t: u32, _n: *const u8, _f: u32, _c: *mut u8) -> i32 {
+unsafe extern "system" fn enum_players_cb(id: u32, t: u32, _n: *const u8, f: u32, _c: *mut u8) -> i32 {
     ENUM_COUNT.fetch_add(1, Ordering::SeqCst);
     ENUM_LAST_ID.store(id, Ordering::SeqCst);
+    // B-29: record dwPlayerType/dwFlags (players must report
+    // DPPLAYERTYPE_PLAYER=1, local players DPENUMPLAYERS_LOCAL=8).
+    ENUM_LAST_TYPE.store(t, Ordering::SeqCst);
+    ENUM_LAST_FLAGS.store(f, Ordering::SeqCst);
     1
 }
-unsafe extern "system" fn enum_conn_cb(g: *const G, _blob: *const u8, size: u32, _n: *const u8, _f: u32, _c: *mut u8) -> i32 {
+unsafe extern "system" fn enum_conn_cb(g: *const G, blob: *const u8, size: u32, _n: *const u8, _f: u32, _c: *mut u8) -> i32 {
     let n = CONN_COUNT.fetch_add(1, Ordering::SeqCst);
     if n == 0 {
         CONN_FIRST_D1.store(unsafe { (*g).d1 }, Ordering::SeqCst);
     }
     CONN_LAST_SIZE.store(size, Ordering::SeqCst);
+    if !blob.is_null() && size > 0 {
+        if let Ok(mut slot) = CONN_BLOB.lock() {
+            *slot = unsafe { std::slice::from_raw_parts(blob, size as usize) }.to_vec();
+        }
+    }
     1
 }
 unsafe extern "system" fn enum_addr_cb(_g: *const G, _s: u32, _d: *const u8, _c: *mut u8) -> i32 {
@@ -144,7 +160,10 @@ fn main() {
         let hr = qi(obj, &IID4, &mut out);
         check(&format!("QI(IID_IDirectPlay4) hr={hr:#x} identity"), hr == 0 && out == obj);
         let hr = qi(obj, &IID4A, &mut out);
-        check(&format!("QI(IID_IDirectPlay4A) hr={hr:#x}"), hr == 0 && out == obj);
+        // B-06/EV-053: the IID4A pointer is a DIFFERENT header
+        // object from the create/IID4 pointer (oracle-observed);
+        // identity is only required for IID4 above.
+        check(&format!("QI(IID_IDirectPlay4A) hr={hr:#x} distinct"), hr == 0 && !out.is_null() && out != obj);
         out = obj;
         let hr = qi(obj, &BOGUS, &mut out);
         check(&format!("QI(bogus) hr={hr:#010x} null"), hr == 0x80004002 && out.is_null());
@@ -152,7 +171,8 @@ fn main() {
         // NOT the IID4A pointer (QI returns a different pointer,
         // observed on the oracle runner) and calling Open through
         // the create pointer crashes there. Switch to the QI'd
-        // IID4A pointer for all remaining slots (identity on ours).
+        // IID4A pointer for all remaining slots.
+        let create_ptr = obj;
         let mut obj4a: *mut u8 = std::ptr::null_mut();
         let hr = qi(obj, &IID4A, &mut obj4a);
         if hr == 0 && !obj4a.is_null() {
@@ -197,7 +217,7 @@ fn main() {
         let ci: CreateInstFn = slot(fac, 4);
         let mut created: *mut u8 = std::ptr::null_mut();
         let hr = ci(fac, std::ptr::null_mut(), &IID4, &mut created);
-        check(&format!("Factory.CreateInstance(IID4) hr={hr:#x} identity"), hr == 0 && created == obj);
+        check(&format!("Factory.CreateInstance(IID4) hr={hr:#x} identity"), hr == 0 && created == create_ptr);
 
         // ---- Phase 10 slice 1: session/player lifecycle + lobby ----
         type OpenFn = unsafe extern "system" fn(*mut u8, *mut u8, u32) -> u32;
@@ -277,11 +297,19 @@ fn main() {
         let hr = gpn(obj, pid1, nbuf.as_mut_ptr(), &mut nsize);
         check(&format!("slot21 fetch hr={hr:#x} size={nsize}"), hr == 0 && nsize == 30 && &nbuf[16..22] == b"Tester");
         ENUM_COUNT.store(0, Ordering::SeqCst);
+        ENUM_LAST_TYPE.store(999, Ordering::SeqCst);
+        ENUM_LAST_FLAGS.store(999, Ordering::SeqCst);
         let ep: EnumPlayersFn = slot(obj, 12);
         let hr = ep(obj, std::ptr::null(), enum_players_cb as *mut u8, std::ptr::null_mut(), 0);
         check(
             &format!("slot12 EnumPlayers hr={hr:#x} count={} last={}", ENUM_COUNT.load(Ordering::SeqCst), ENUM_LAST_ID.load(Ordering::SeqCst)),
             hr == 0 && ENUM_COUNT.load(Ordering::SeqCst) == 2 && ENUM_LAST_ID.load(Ordering::SeqCst) == 2,
+        );
+        // B-29: callback dwPlayerType must be DPPLAYERTYPE_PLAYER
+        // (1) and local players must carry DPENUMPLAYERS_LOCAL (8).
+        check(
+            &format!("slot12 EnumPlayers type={} flags={:#x}", ENUM_LAST_TYPE.load(Ordering::SeqCst), ENUM_LAST_FLAGS.load(Ordering::SeqCst)),
+            ENUM_LAST_TYPE.load(Ordering::SeqCst) == 1 && ENUM_LAST_FLAGS.load(Ordering::SeqCst) & 0x8 != 0,
         );
         let dp: DestroyPlayerFn = slot(obj, 9);
         let hr = dp(obj, pid2);
@@ -535,8 +563,15 @@ fn main() {
         let hr2 = gconn(obj, 0, ga, cbuf.as_mut_ptr(), &mut csz);
         check(&format!("slot41 SetConnSettings hr={hr:#x} get={hr2:#x} size={csz}"), hr == 0 && hr2 == 0 && csz == 128);
         let iconn: InitConnFn = slot(obj, 38);
-        let hr = iconn(obj, blob.as_mut_ptr(), 0);
-        check(&format!("slot38 InitializeConnection hr={hr:#x}"), hr == 0);
+        // B-29: feed back the exact EnumConnections blob (a
+        // DPADDRESS chunk list), not a synthetic dwSize buffer.
+        let mut conn_blob = CONN_BLOB.lock().map(|g| g.clone()).unwrap_or_default();
+        let hr = if conn_blob.is_empty() {
+            0x8007_0057
+        } else {
+            iconn(obj, conn_blob.as_mut_ptr(), 0)
+        };
+        check(&format!("slot38 InitializeConnection hr={hr:#x} blob={}", conn_blob.len()), hr == 0 && !conn_blob.is_empty());
         let sstart: StartSessFn = slot(obj, 42);
         let hr = sstart(obj, 0, ga);
         let hrbad = sstart(obj, 0, 999);
@@ -555,10 +590,12 @@ fn main() {
         let byemsg = b"bye";
         let hr = sex(obj, sid1, sid1, 0, byemsg.as_ptr() as *mut u8, 3, 0, 0, std::ptr::null_mut(), &mut mid);
         let gq: GetQueueFn = slot(obj, 50);
-        let mut qmax: u32 = 0;
-        let mut qnum: u32 = 0;
-        let hr2 = gq(obj, 0, 0, 0, &mut qmax, &mut qnum);
-        check(&format!("slot50 GetMessageQueue hr={hr2:#x} max={qmax} num={qnum} mid={mid}"), hr == 0 && hr2 == 0 && mid >= 1 && qnum == 1 && qmax == 65535);
+        // B-29/B-15: header order is (lpdwNumMsgs, lpdwNumBytes) —
+        // counts, not the old swapped (65535, count) encoding.
+        let mut qmsgs: u32 = 0;
+        let mut qbytes: u32 = 0;
+        let hr2 = gq(obj, 0, 0, 0, &mut qmsgs, &mut qbytes);
+        check(&format!("slot50 GetMessageQueue hr={hr2:#x} msgs={qmsgs} bytes={qbytes} mid={mid}"), hr == 0 && hr2 == 0 && mid >= 1 && qmsgs == 1 && qbytes == 3);
         let cancel_fn: CancelFn = slot(obj, 51);
         let hr = cancel_fn(obj, mid, 0);
         let hr2 = cancel_fn(obj, mid, 0);
@@ -566,10 +603,18 @@ fn main() {
         let mut mid2: u32 = 0;
         let _ = sex(obj, sid1, sid1, 0, byemsg.as_ptr() as *mut u8, 3, 0, 0, std::ptr::null_mut(), &mut mid2);
         let cprio: unsafe extern "system" fn(*mut u8, u32, u32, u32) -> u32 = slot(obj, 52);
+        // B-29/B-08: CancelPriority(dwMinPriority, dwMaxPriority,
+        // dwFlags) — there are no pending sends to cancel, and it
+        // must NOT delete the queued received message. Only
+        // CancelMessage(mid2) removes it.
         let hr = cprio(obj, mid2, 0, 0);
         let mut qnum2: u32 = 99;
-        let _ = gq(obj, 0, 0, 0, &mut qmax, &mut qnum2);
-        check(&format!("slot52 CancelPriority hr={hr:#x} num_after={qnum2}"), hr == 0 && qnum2 == 0);
+        let _ = gq(obj, 0, 0, 0, &mut qmsgs, &mut qnum2);
+        let hr_after_prio = qnum2;
+        let hr_cancel = cancel_fn(obj, mid2, 0);
+        let mut qnum3: u32 = 99;
+        let _ = gq(obj, 0, 0, 0, &mut qmsgs, &mut qnum3);
+        check(&format!("slot52 CancelPriority hr={hr:#x} num_after={hr_after_prio} cancel={hr_cancel:#x} num_final={qnum3}"), hr == 0 && hr_after_prio == 1 && hr_cancel == 0 && qnum3 == 0);
         let hr = close_fn(obj);
         let sopen: SecureOpenFn = slot(obj, 39);
         let hr2 = sopen(obj, desc.as_mut_ptr() as *mut u8, 2, std::ptr::null_mut(), std::ptr::null_mut());

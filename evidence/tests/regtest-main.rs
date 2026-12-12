@@ -2,7 +2,7 @@
 // DllUnregisterServer directly (regsvr32 hangs on windows-latest
 // runners — see phase18 evidence), verifies both CLSID InprocServer32
 // keys, and prints progress with flushing so a hang is locatable.
-// Usage: regtest.exe <dllpath> register|unregister
+// Usage: regtest.exe <dllpath> register|unregister|hklm-install|hklm-restore
 use std::ffi::CString;
 use std::io::Write;
 
