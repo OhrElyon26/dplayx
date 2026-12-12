@@ -93,6 +93,12 @@ static SESSION_COUNT: AtomicU32 = AtomicU32::new(0);
 static SESSION_FIRST_SIZE: AtomicU32 = AtomicU32::new(0);
 
 unsafe extern "system" fn enum_sessions_cb(desc: *const u8, _to: *mut u32, _f: u32, _c: *mut u8) -> i32 {
+    // B-11: the final DPESC_TIMEDOUT callback passes a NULL desc;
+    // that is the enumeration terminator, not another session
+    // (and must never be dereferenced).
+    if desc.is_null() {
+        return 1;
+    }
     let n = SESSION_COUNT.fetch_add(1, Ordering::SeqCst);
     if n == 0 {
         SESSION_FIRST_SIZE.store(unsafe { *(desc as *const u32) }, Ordering::SeqCst);
@@ -582,10 +588,16 @@ fn main() {
         chat_struct[0] = 12;
         chat_struct[2] = chat_text.as_ptr() as usize;
         let hr = chat_fn(obj, sid1, sid1, 0, chat_struct.as_mut_ptr() as *mut u8);
-        msz = 32;
-        let hr2 = recv_fn(obj, &mut from_id, &mut to_id, 0, mbuf.as_mut_ptr(), &mut msz);
-        check(&format!("slot40 SendChatMessage hr={hr:#x} recv={hr2:#x} data_ok={}", &mbuf[..7] == b"hi chat"),
-            hr == 0 && hr2 == 0 && &mbuf[..7] == b"hi chat");
+        // B-05/B-21: chat is delivered as a DPMSG_CHAT payload
+        // (36-byte header + text), so the old 32-byte buffer is
+        // too small and correctly gets DPERR_BUFFERTOOSMALL
+        // without consuming the message.
+        let mut chat_buf = vec![0u8; 128];
+        let mut csz2: u32 = 128;
+        let hr2 = recv_fn(obj, &mut from_id, &mut to_id, 0, chat_buf.as_mut_ptr(), &mut csz2);
+        let ctype = u32::from_le_bytes(chat_buf[0..4].try_into().unwrap());
+        check(&format!("slot40 SendChatMessage hr={hr:#x} recv={hr2:#x} type={ctype:#x} data_ok={}", &chat_buf[36..43] == b"hi chat"),
+            hr == 0 && hr2 == 0 && ctype == 0x0109 && &chat_buf[36..43] == b"hi chat");
         let mut mid: u32 = 0;
         let byemsg = b"bye";
         let hr = sex(obj, sid1, sid1, 0, byemsg.as_ptr() as *mut u8, 3, 0, 0, std::ptr::null_mut(), &mut mid);
@@ -608,13 +620,13 @@ fn main() {
         // must NOT delete the queued received message. Only
         // CancelMessage(mid2) removes it.
         let hr = cprio(obj, mid2, 0, 0);
-        let mut qnum2: u32 = 99;
-        let _ = gq(obj, 0, 0, 0, &mut qmsgs, &mut qnum2);
-        let hr_after_prio = qnum2;
+        // First out-param is the message COUNT (second is bytes).
+        let (mut msgs_after, mut bytes_after) = (99u32, 99u32);
+        let _ = gq(obj, 0, 0, 0, &mut msgs_after, &mut bytes_after);
         let hr_cancel = cancel_fn(obj, mid2, 0);
-        let mut qnum3: u32 = 99;
-        let _ = gq(obj, 0, 0, 0, &mut qmsgs, &mut qnum3);
-        check(&format!("slot52 CancelPriority hr={hr:#x} num_after={hr_after_prio} cancel={hr_cancel:#x} num_final={qnum3}"), hr == 0 && hr_after_prio == 1 && hr_cancel == 0 && qnum3 == 0);
+        let (mut msgs_final, mut _bytes_final) = (99u32, 99u32);
+        let _ = gq(obj, 0, 0, 0, &mut msgs_final, &mut _bytes_final);
+        check(&format!("slot52 CancelPriority hr={hr:#x} msgs_after={msgs_after} bytes_after={bytes_after} cancel={hr_cancel:#x} msgs_final={msgs_final}"), hr == 0 && msgs_after == 1 && hr_cancel == 0 && msgs_final == 0);
         let hr = close_fn(obj);
         let sopen: SecureOpenFn = slot(obj, 39);
         let hr2 = sopen(obj, desc.as_mut_ptr() as *mut u8, 2, std::ptr::null_mut(), std::ptr::null_mut());
