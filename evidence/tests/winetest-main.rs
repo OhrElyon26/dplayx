@@ -523,7 +523,7 @@ fn main() {
         let mut gb: u32 = 0;
         let mut na = mkname(b"Alpha\0");
         let _ = cg(obj, &mut ga, na.as_mut_ptr() as *mut u8, std::ptr::null_mut(), 0, 0);
-        let mut nb = mkname(b"Beta\0");
+        let mut nb = mkname(b"Dev\0");
         let _ = cg(obj, &mut gb, nb.as_mut_ptr() as *mut u8, std::ptr::null_mut(), 0, 0);
         check(&format!("s3 groups ga={ga} gb={gb}"), ga == 3 && gb == 4);
         let agt: AddDelFn = slot(obj, 32);

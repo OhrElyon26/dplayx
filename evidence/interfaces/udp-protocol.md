@@ -1,7 +1,7 @@
-# DPlayX Beta UDP Transport Protocol ("DPX1")
+# DPlayX Dev UDP Transport Protocol ("DPX1")
 
-Status: COMPATIBILITY-DECISION (Beta). This protocol is DPlayX's own
-transport design for the terminal-only Beta milestone (DEC-006). It is
+Status: COMPATIBILITY-DECISION (Dev). This protocol is DPlayX's own
+transport design for the terminal-only Dev milestone (DEC-006). It is
 deliberately simple and is NOT claimed wire-compatible with Microsoft's
 DirectPlay runtime: no differential packet capture against the oracle
 exists yet (DOC-003 protocol row remains UNKNOWN for the native wire
@@ -56,8 +56,8 @@ payloads are dropped silently. Maximum packet 65507 bytes.
 ## Verification
 
 Two-process Wine test (evidence/tests/nettest-main.rs): host process
-creates "BetaRoom", client discovers it via EnumSessions
-(name=BetaRoom after pointer relocation), joins (assigned ID 2),
+creates "DevRoom", client discovers it via EnumSessions
+(name=DevRoom after pointer relocation), joins (assigned ID 2),
 sends "ping-from-client" (host Receive pops it from=2), host replies
 "pong-from-host" (client Receive pops it from=1). Both processes exit
 0. See EV-026 in DOC-018.

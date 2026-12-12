@@ -20,7 +20,7 @@ Environments exercised:
 | Runtime generation | DirectPlay 2/3/4 + Lobby (DP8: see below) |
 | Interface | IID_IDirectPlay4A (53 slots) primary; QI whitelist DP/2/2A/3/3A/4/4A |
 | Method coverage | All 53 DP4A slots implemented, 0 stubs (EV-025) |
-| Provider | MODEM/TCPIP-native records via DirectPlayCreate guid (archive behavior); transport = DPX1 UDP (Beta COMPATIBILITY-DECISION, not oracle wire) |
+| Provider | MODEM/TCPIP-native records via DirectPlayCreate guid (archive behavior); transport = DPX1 UDP (Dev COMPATIBILITY-DECISION, not oracle wire) |
 | Transport | Local loopback queue; UDP 47747 host/client (Phase 11) |
 | Network mode | Local + LAN (two-process on one host; broadcast/loopback discovery) |
 | Session mode | Hosting (CREATE), Joined (JOIN), Idle/Closed guards (EV-033..036) |
@@ -43,7 +43,7 @@ Per-area status (§18.2 vocabulary):
 | Lobby QI + EnumAddress (slot 5) | Unit-tested + Wine/CI runtime | EV-023; slots >=19 UNKNOWN arity, not exposed |
 | DirectPlayLobbyCreateA/W exports | Unit-tested (EV-035) | Returns singleton lobby; oracle differential pending |
 | DirectPlayEnumerate* | Unit-tested; single TCP/IP provider archive-observed | EV-035 verification |
-| DPX1 UDP transport | Interoperability-tested (our own two endpoints) | EV-026 + EV-035 relay; NOT oracle-wire compatible (Beta decision) |
+| DPX1 UDP transport | Interoperability-tested (our own two endpoints) | EV-026 + EV-035 relay; NOT oracle-wire compatible (Dev decision) |
 | Registry install/unregister | OBSERVED on real Windows CI (EV-038, run 48960304983); Wine-tested earlier (EV-037) | DllRegisterServer writes both HKCU CLSID keys, unregister removes. COM activation via registry still inconclusive on the CI image (orphaned HKLM registration + non-elevated token, EV-038) — clean-machine proof pending (OPS-002) |
 | Static CRT / clean load | Verified Wine + CI | No VCRUNTIME140 import (EV-035); clean-machine test still pending (OPS-002) |
 | DirectPlay 8 | Unsupported (DEC-007) | Deliberately out of declared scope; inventory only |

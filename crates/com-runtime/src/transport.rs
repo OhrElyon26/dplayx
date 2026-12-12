@@ -1,4 +1,4 @@
-//! Phase 11 UDP transport (Beta scope).
+//! Phase 11 UDP transport (Dev scope).
 //!
 //! Wire format "DPX1" (documented in evidence/interfaces/udp-protocol.md):
 //!   magic[4] | type u8 | payload
@@ -10,7 +10,7 @@
 //!   MSG(5):      from u32 | to u32 | flags u32 | data
 //!   LEAVE(6):    u32 player-id LE
 //!
-//! This is the DPlayX Beta transport: host listens on UDP_PORT, clients
+//! This is the DPlayX Dev transport: host listens on UDP_PORT, clients
 //! discover via broadcast/loopback DISCOVER, join, and exchange MSG
 //! packets that enter the same local queue as loopback Sends. It is NOT
 //! claimed wire-compatible with Microsoft's runtime (no differential

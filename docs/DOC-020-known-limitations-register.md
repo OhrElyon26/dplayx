@@ -3,7 +3,7 @@
 Document ID: DPLAYX-SDLC-001 / DOC-020
 Version: 0.1 (created in Phase 17 pass, EV-037 — 2026-12-12)
 Published per DEC-006 / blueprint §18.1 criterion 16. Each entry:
-limitation, impact, evidence, status. “Accepted” = documented Beta
+limitation, impact, evidence, status. “Accepted” = documented Dev
 behavior; “Pending” = needs the stated evidence/environment.
 
 ## Functional limitations
@@ -11,7 +11,7 @@ behavior; “Pending” = needs the stated evidence/environment.
 1. DirectPlay 8 not implemented (DEC-007). Status: Unsupported,
    deliberately out of Stable declared scope. Inventory retained in
    evidence/interfaces/dp8-inventory.*.
-2. DPX1 UDP wire format is a Beta COMPATIBILITY-DECISION, not
+2. DPX1 UDP wire format is a Dev COMPATIBILITY-DECISION, not
    Microsoft-oracle wire compatible (evidence/interfaces/udp-protocol.md).
    Our endpoints interoperate with each other only.
 3. Single shared inbound queue (no per-endpoint routing). Accepted;
@@ -56,7 +56,7 @@ behavior; “Pending” = needs the stated evidence/environment.
 9a. Platform floor is Windows 10: Rust std imports
    bcryptprimitives.dll (ProcessPrng) and
    api-ms-win-core-synch-l1-2-0.dll (WaitOnAddress) — LoadLibrary
-   fails on Windows 7/8 (EV-048). No win7 thunking in Beta scope.
+   fails on Windows 7/8 (EV-048). No win7 thunking in Dev scope.
 9b. Legacy DirectPlayEnumerateA/W return only the TCP/IP provider
    (archive-observed single-SP behavior), while EnumConnections
    (slot 35) lists Serial/Modem/TCPIP; SP version fields are 0.

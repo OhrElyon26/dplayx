@@ -121,7 +121,7 @@ fn main() {
     let close_fn: CloseFn = unsafe { slot(obj, 4) };
 
     if mode == "host" {
-        let room = b"BetaRoom\0";
+        let room = b"DevRoom\0";
         let mut desc = make_desc(room);
         let hr = unsafe { open_fn(obj, desc.as_mut_ptr() as *mut u8, 2) };
         println!("HOST_OPEN hr={hr:#x}");
@@ -170,7 +170,7 @@ fn main() {
         }
         let found = DISC_COUNT.load(Ordering::SeqCst) > 0;
         println!("CLIENT_DISCOVERED found={found} name={}", disc_name_store().lock().unwrap().clone());
-        let room = b"BetaRoom\0";
+        let room = b"DevRoom\0";
         let mut desc = make_desc(room);
         let hr = unsafe { open_fn(obj, desc.as_mut_ptr() as *mut u8, 1) };
         println!("CLIENT_JOIN hr={hr:#x}");

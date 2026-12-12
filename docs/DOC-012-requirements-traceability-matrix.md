@@ -34,12 +34,12 @@ Rules (§16.3): no untracked requirement, no undocumented exception, no release 
 | REQ-COM-005 | EV-004; EV-022..025) | com-runtime | T-COM-005 identity suite | Partial — Wine smoke PASS (EV-022..025); Windows pending | Draft—partial |
 | REQ-COM-006 | EV-008 (negative; EV-022..025) | com-runtime, dll/dplayx | T-COM-006 activation/registration suite (Windows env) | Partial — Wine smoke PASS (EV-022..025); Windows pending | Draft—partial |
 | REQ-COM-007 | EV-022..025 | com-runtime, message-engine | T-COM-007 callback lifetime tests | Partial — Wine smoke PASS (EV-022..025); Windows pending | Draft—partial |
-| REQ-PROTO-001 | EV-010 (negative), EV-011 UNKNOWN; EV-026) | protocol-dp4, protocol-dp8 | T-PROTO-001 spec review | Partial — DPX1 Beta wire (COMPATIBILITY-DECISION, EV-026); native format UNKNOWN | Draft—partial |
-| REQ-PROTO-002 | EV-011 UNKNOWN; EV-026) | protocol-dp4, protocol-dp8 | T-PROTO-002 test-vector suite | Partial — DPX1 Beta wire (COMPATIBILITY-DECISION, EV-026); native format UNKNOWN | Draft—partial |
-| REQ-PROTO-003 | EV-011 UNKNOWN; EV-026) | protocol-dp4, protocol-dp8, transport | T-PROTO-003 malformed-input suite | Partial — DPX1 Beta wire (COMPATIBILITY-DECISION, EV-026); native format UNKNOWN | Draft—partial |
-| REQ-PROTO-004 | EV-011 UNKNOWN; EV-026) | session-engine, protocol-dp4/dp8 | T-PROTO-004 state-transition suite | Partial — DPX1 Beta wire (COMPATIBILITY-DECISION, EV-026); native format UNKNOWN | Draft—partial |
-| REQ-PROTO-005 | EV-011 UNKNOWN; EV-026) | protocol-dp4, protocol-dp8 | T-PROTO-005 negotiation tests | Partial — DPX1 Beta wire (COMPATIBILITY-DECISION, EV-026); native format UNKNOWN | Draft—partial |
-| REQ-PROTO-006 | EV-011 UNKNOWN; EV-026) | protocol-dp4 | T-PROTO-006 differential reliability tests | Partial — DPX1 Beta wire (COMPATIBILITY-DECISION, EV-026); native format UNKNOWN | Draft—partial |
+| REQ-PROTO-001 | EV-010 (negative), EV-011 UNKNOWN; EV-026) | protocol-dp4, protocol-dp8 | T-PROTO-001 spec review | Partial — DPX1 Dev wire (COMPATIBILITY-DECISION, EV-026); native format UNKNOWN | Draft—partial |
+| REQ-PROTO-002 | EV-011 UNKNOWN; EV-026) | protocol-dp4, protocol-dp8 | T-PROTO-002 test-vector suite | Partial — DPX1 Dev wire (COMPATIBILITY-DECISION, EV-026); native format UNKNOWN | Draft—partial |
+| REQ-PROTO-003 | EV-011 UNKNOWN; EV-026) | protocol-dp4, protocol-dp8, transport | T-PROTO-003 malformed-input suite | Partial — DPX1 Dev wire (COMPATIBILITY-DECISION, EV-026); native format UNKNOWN | Draft—partial |
+| REQ-PROTO-004 | EV-011 UNKNOWN; EV-026) | session-engine, protocol-dp4/dp8 | T-PROTO-004 state-transition suite | Partial — DPX1 Dev wire (COMPATIBILITY-DECISION, EV-026); native format UNKNOWN | Draft—partial |
+| REQ-PROTO-005 | EV-011 UNKNOWN; EV-026) | protocol-dp4, protocol-dp8 | T-PROTO-005 negotiation tests | Partial — DPX1 Dev wire (COMPATIBILITY-DECISION, EV-026); native format UNKNOWN | Draft—partial |
+| REQ-PROTO-006 | EV-011 UNKNOWN; EV-026) | protocol-dp4 | T-PROTO-006 differential reliability tests | Partial — DPX1 Dev wire (COMPATIBILITY-DECISION, EV-026); native format UNKNOWN | Draft—partial |
 | REQ-SEC-001 | — | transport, protocol engines | T-SEC-001 hostile-input review/tests | Host tests PASS — hostile packet handling, mutation fuzz, truncation sweep (EV-037) | Draft—partial |
 | REQ-SEC-002 | — | protocol-dp4, protocol-dp8 | T-SEC-002 bounds validation tests | Host tests PASS — codec bounds, copy_in cap, read_cstr bound (EV-030/037) | Draft—partial |
 | REQ-SEC-003 | — | transport, message-engine | T-SEC-003 allocation-limit tests | Host tests PASS — 16 MiB copy_in cap at unit+slot level (EV-030/037) | Draft—partial |

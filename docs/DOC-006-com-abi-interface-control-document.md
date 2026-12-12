@@ -2,7 +2,7 @@
 
 Document ID: DPLAYX-SDLC-001 / DOC-006
 Version: 0.1 (seed, 2026-12-12, Phase 5)
-Status: Draft—Beta (2026-12-12): signatures/arity cross-verified (53/53); runtime conformance Wine-tested Phases 9–11 (65/65 smoke + two-process transport); Windows native conformance pending
+Status: Draft—Dev (2026-12-12): signatures/arity cross-verified (53/53); runtime conformance Wine-tested Phases 9–11 (65/65 smoke + two-process transport); Windows native conformance pending
 Sources: evidence/interfaces/method-signatures.json (dplay.h STDMETHOD declarations), vtable-catalogue.json (native ret-arity), clsid-iid-registry.json, hresult-catalogue.json, lobby-catalogue.json, callback-catalogue.json; oracle exports EV-015
 
 ## 1. Scope

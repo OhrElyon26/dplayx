@@ -1338,7 +1338,7 @@ regression testing for updates.
   -------------------- -------------------------------------------------------
   Research prototype   Experimental; no compatibility claims
   Alpha                Core architecture and functionality under development
-  Beta                 Integrated implementation undergoing broad testing
+  Dev                  Integrated implementation undergoing broad testing
   Release candidate    Acceptance criteria met, pending final approval
   Stable               Approved release with documented support scope
   Maintenance          Defect and security updates

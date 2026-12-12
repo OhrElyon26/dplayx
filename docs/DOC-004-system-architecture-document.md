@@ -2,7 +2,7 @@
 
 Document ID: DPLAYX-SDLC-001 / DOC-004
 Version: 0.1 (seed, 2026-12-12, Phase 6 in progress)
-Status: Draft—Beta (2026-12-12): architecture implemented (win32-abi, dplay-types, com-runtime session/lobby, Phase 11 UDP transport); Windows referee review pending
+Status: Draft—Dev (2026-12-12): architecture implemented (win32-abi, dplay-types, com-runtime session/lobby, Phase 11 UDP transport); Windows referee review pending
 Inputs: Blueprint §7/§8/§9, DOC-003 inventories, DOC-006 ICD, DOC-018 evidence, DOC-016 risks
 
 ## 1. Architecture principles (Blueprint §7.1)
@@ -92,7 +92,7 @@ Controls (summary, detail in DOC-009): untrusted-input validation everywhere at 
 
 - ADR-001 (DEC-001/002/003): Blueprint approved; archives are reference-only; scope phasing DP4+Lobby first, DP8 separate later milestone.
 - ADR-002 (DEC-004): Rust 1.100.1 pinned; cargo-xwin linking for Linux-host builds; native MSVC vs xwin release standardization open for DOC-013.
-- ADR-003 (DEC-005/006): Wine is a development smoke environment, never a Windows referee; terminal-only execution to at most Beta until Windows evidence exists.
+- ADR-003 (DEC-005/006): Wine is a development smoke environment, never a Windows referee; terminal-only execution to at most Dev until Windows evidence exists.
 - ADR-004 (this slice): Interface signatures are generated from header + ret-arity evidence (DOC-006), not hand-maintained; constants in dplay-types are generated files.
 
 ## 7. Phase 6 exit path

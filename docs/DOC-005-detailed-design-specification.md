@@ -2,7 +2,7 @@
 
 Document ID: DPLAYX-SDLC-001 / DOC-005
 Version: 0.1 (seed, 2026-12-12, Phase 7 in progress)
-Status: Draft—Beta (2026-12-12): FFI/session/transport contracts implemented in Phases 9–11; adapter internals deepen with Windows evidence
+Status: Draft—Dev (2026-12-12): FFI/session/transport contracts implemented in Phases 9–11; adapter internals deepen with Windows evidence
 Inputs: DOC-003 inventories, DOC-004 architecture, DOC-006 ICD, evidence/interfaces/{method-signatures,vtable-catalogue,callback-catalogue,error-translation,hresult-catalogue}.json, Blueprint §8
 
 ## 1. win32-abi crate — FFI contracts

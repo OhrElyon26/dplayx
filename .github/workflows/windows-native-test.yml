@@ -1,6 +1,6 @@
 name: Windows native test (real Windows)
 
-# Runs the Beta verification suite on a genuine Microsoft Windows
+# Runs the Dev verification suite on a genuine Microsoft Windows
 # runner (windows-latest): native MSVC build of dplayx.dll, export
 # ordinal verification, the Wine smoke harness executed natively on
 # Windows, and an informational differential run against Microsoft's

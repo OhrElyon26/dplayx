@@ -42,7 +42,7 @@ Maintained per Blueprint §4.4 (decision log) and §4.3 (change control). Materi
 ## DEC-006 — Terminal-only execution of the full project; Stable certification explicitly gated on Windows
 
 - Date: 2026-12-12
-- Decision: Execute every phase achievable from this terminal (REA static RE, specifications, Rust implementation, cargo-xwin builds, Wine runtime/differential-under-Wine tests labelled non-referee, Linux unit/fuzz/stress tests, packaging, documentation). Target release stage without a Windows referee environment is at most Beta (§15.1): code-complete and Wine/Linux-tested, with DOC-019/DOC-020 publishing exactly which §18.1 criteria remain unverified.
+- Decision: Execute every phase achievable from this terminal (REA static RE, specifications, Rust implementation, cargo-xwin builds, Wine runtime/differential-under-Wine tests labelled non-referee, Linux unit/fuzz/stress tests, packaging, documentation). Target release stage without a Windows referee environment is at most Dev (§15.1): code-complete and Wine/Linux-tested, with DOC-019/DOC-020 publishing exactly which §18.1 criteria remain unverified.
 - Explicitly NOT waived: G3 (Windows reference environments), G9/G11/G13/G14/G16 sign-off evidence (COM activation/registration on real Windows, differential interop vs Microsoft runtime on Windows, application interop, clean-machine deployment). No compatibility status above "Unit-tested / Wine-tested" will be claimed for any feature until Windows evidence exists.
 - Seeded Phase 4 inventories with REA-generated evidence: evidence/exports/oracle-dplayx-exports.json (11 ordinals, matches verified doc), oracle-dplayx-imports.json, evidence/reference-manifests/ (inspect + sha256sums). See DOC-003.
 

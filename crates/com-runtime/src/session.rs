@@ -737,7 +737,7 @@ unsafe fn open_impl(_this: *mut c_void, desc: *mut c_void, flags: u32) -> u32 {
     let create_bit = flags & DPOPEN_CREATE != 0;
     // B-04: exactly one of JOIN/CREATE (JOIN|CREATE silently meant
     // CREATE before). DPOPEN_RETURNSTATUS (0x80) is accepted and
-    // treated as a synchronous open (documented Beta simplification).
+    // treated as a synchronous open (documented Dev simplification).
     if join_bit == create_bit {
         return HResult::E_INVALIDARG.0;
     }
