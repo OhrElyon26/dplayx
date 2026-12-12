@@ -34,6 +34,11 @@ fn disc_name_store() -> &'static Mutex<String> {
 }
 
 unsafe extern "system" fn sess_cb(desc: *const u8, _to: *mut u32, _f: u32, _c: *mut u8) -> i32 {
+    // B-11: final DPESC_TIMEDOUT callback has a NULL desc — it is
+    // the terminator, not a discovered session; never dereference.
+    if desc.is_null() {
+        return 1;
+    }
     DISC_COUNT.fetch_add(1, Ordering::SeqCst);
     unsafe {
         let name_ptr = *(desc.add(48) as *const usize) as *const u8;
