@@ -195,9 +195,7 @@ jobs:
           GAME_PATH: ${{ inputs.game_path }}
         run: |
           set -e
-          ENC_URL=$(python3 -c "import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1],safe=''))" "$GAME_URL")
-          ENC_PATH=$(python3 -c "import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1],safe=''))" "$GAME_PATH")
-          RESP=$(curl -s "https://cloud-api.yandex.net/v1/disk/public/resources/download?public_key=${ENC_URL}&path=${ENC_PATH}")
+          RESP=$(curl -s -G "https://cloud-api.yandex.net/v1/disk/public/resources/download" --data-urlencode "public_key=${GAME_URL}" --data-urlencode "path=${GAME_PATH}")
           echo "$RESP" | head -c 300; echo
           HREF=$(echo "$RESP" | sed -n 's/.*"href"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
           test -n "$HREF"
