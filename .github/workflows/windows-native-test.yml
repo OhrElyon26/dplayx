@@ -9,6 +9,22 @@ name: Windows native test (real Windows)
 
 on:
   workflow_dispatch:
+    inputs:
+      game_url:
+        description: "Yandex Disk public link (folder or file page) holding the game installer"
+        required: false
+        default: ""
+        type: string
+      game_path:
+        description: "Path of the installer inside the Yandex folder"
+        required: false
+        default: "/setup_stronghold_crusader_extreme_hd_1.41(a)_(45299).exe"
+        type: string
+      game_exe:
+        description: "Game executable name after install"
+        required: false
+        default: "Stronghold Crusader.exe"
+        type: string
   push:
     branches: [main]
 
@@ -148,3 +164,87 @@ jobs:
   # Oracle differential/perf job removed 2026-12-12: the oracle
   # machine was a borrowed PC and has been returned (EV-052..055
   # recorded in DOC-018; job definition is in git history).
+
+  # Manual real-game smoke test (workflow_dispatch only, URL passed
+  # at dispatch time — no game file or URL is committed to the repo).
+  # Silent-installs the user's own game copy, drops our CI-built
+  # dplayx.dll beside the game exe, launches it, and proves the
+  # process stays alive (screenshot artifact). Wine control test
+  # 2026-12-13: Stronghold Crusader crashes identically under Wine
+  # with builtin and our DLL (needs a registered install), hence
+  # the genuine-Windows path here.
+  game-smoke:
+    if: github.event_name == 'workflow_dispatch' && inputs.game_url != ''
+    runs-on: windows-latest
+    steps:
+      - name: Clone repository (SHA-256 object format)
+        shell: bash
+        run: git clone --depth 1 --branch main "https://github.com/${{ github.repository }}.git" .
+
+      - name: Build dplayx.dll (native MSVC, i686-pc-windows-msvc)
+        shell: bash
+        run: |
+          cargo build -p dplayx --release --target i686-pc-windows-msvc
+          rustc --edition 2024 -O scripts/build/fix-export-ordinals.rs -o fix-export-ordinals.exe
+          ./fix-export-ordinals.exe target/i686-pc-windows-msvc/release/dplayx.dll
+
+      - name: Download game installer (Yandex public link)
+        shell: bash
+        env:
+          GAME_URL: ${{ inputs.game_url }}
+          GAME_PATH: ${{ inputs.game_path }}
+        run: |
+          set -e
+          ENC_URL=$(python3 -c "import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1],safe=''))" "$GAME_URL")
+          ENC_PATH=$(python3 -c "import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1],safe=''))" "$GAME_PATH")
+          RESP=$(curl -s "https://cloud-api.yandex.net/v1/disk/public/resources/download?public_key=${ENC_URL}&path=${ENC_PATH}")
+          echo "$RESP" | head -c 300; echo
+          HREF=$(echo "$RESP" | sed -n 's/.*"href"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+          test -n "$HREF"
+          curl -L -o game-setup.exe "$HREF"
+          ls -la game-setup.exe
+
+      - name: Silent-install game and drop in our DLL
+        shell: bash
+        env:
+          GAME_EXE: ${{ inputs.game_exe }}
+        run: |
+          set -e
+          ./game-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="C:\\Games\\SHC" || ./game-setup.exe /SILENT /SUPPRESSMSGBOXES /NORESTART /DIR="C:\\Games\\SHC"
+          ls "C:/Games/SHC" | head -n 20
+          cp target/i686-pc-windows-msvc/release/dplayx.dll "C:/Games/SHC/dplayx.dll"
+          echo "GAME_EXE_PATH=C:\\Games\\SHC\\${GAME_EXE}" >> "$GITHUB_ENV"
+          echo "GAME_DIR=C:\\Games\\SHC" >> "$GITHUB_ENV"
+
+      - name: Launch game and prove it stays alive
+        shell: powershell
+        run: |
+          $p = Start-Process -FilePath $env:GAME_EXE_PATH -WorkingDirectory $env:GAME_DIR -PassThru
+          Start-Sleep -Seconds 45
+          Add-Type -AssemblyName System.Windows.Forms
+          Add-Type -AssemblyName System.Drawing
+          $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $bmp = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+          $g = [System.Drawing.Graphics]::FromImage($bmp)
+          $g.CopyFromScreen($bounds.X, $bounds.Y, 0, 0, $bmp.Size)
+          $bmp.Save("$PWD\game-shot1.png")
+          $p.Refresh()
+          if ($p.HasExited) {
+            echo "GAME_EXITED code=$($p.ExitCode)"
+            exit 1
+          }
+          echo "GAME_ALIVE pid=$($p.Id)"
+          Start-Sleep -Seconds 20
+          $g.CopyFromScreen($bounds.X, $bounds.Y, 0, 0, $bmp.Size)
+          $bmp.Save("$PWD\game-shot2.png")
+          $p.Kill()
+
+      - name: Upload game evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: game-smoke-evidence
+          path: |
+            game-shot1.png
+            game-shot2.png
+          if-no-files-found: warn
