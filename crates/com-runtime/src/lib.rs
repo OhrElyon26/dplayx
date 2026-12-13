@@ -19,7 +19,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{OnceLock, RwLock};
 
-use dplay_types::{DpCaps, Guid, HResult, guids, hresults};
+use dplay_types::{guids, hresults, DpCaps, Guid, HResult};
 use win32_abi::{append_chunk, catch_ffi, read_u32, write_u32};
 
 use vtable4a::DpVtbl4A;
@@ -94,6 +94,35 @@ pub(crate) fn object() -> &'static DpObject {
     })
 }
 
+pub(crate) fn increment_counter(counter: &AtomicU32) -> u32 {
+    let mut current = counter.load(Ordering::SeqCst);
+    loop {
+        let next = current.saturating_add(1);
+        match counter.compare_exchange_weak(current, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return next,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+pub(crate) fn decrement_counter(counter: &AtomicU32, floor: u32) -> u32 {
+    let mut current = counter.load(Ordering::SeqCst);
+    loop {
+        if current <= floor || current == u32::MAX {
+            return current;
+        }
+        match counter.compare_exchange_weak(
+            current,
+            current - 1,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => return current - 1,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
 pub fn record_provider(guid: &Guid) {
     let mut w = object().provider.write().unwrap_or_else(|e| e.into_inner());
     *w = *guid;
@@ -106,27 +135,15 @@ pub fn recorded_provider() -> Guid {
 /// AddRef on the singleton DirectPlay object (B-12.1: every
 /// creation path must hand out a counted reference).
 pub fn addref_count() -> u32 {
-    object().refcount.fetch_add(1, Ordering::SeqCst) + 1
+    increment_counter(&object().refcount)
 }
 
 /// Release never frees and always returns 1 (MO-02): decrement toward
 /// the clamp at 1, but the return value is constantly 1 (archive-observed
 /// quirk the caps probe relies on).
 fn release_count() -> u32 {
-    let obj = object();
-    loop {
-        let cur = obj.refcount.load(Ordering::SeqCst);
-        if cur <= 1 {
-            return 1;
-        }
-        if obj
-            .refcount
-            .compare_exchange(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-        {
-            return 1;
-        }
-    }
+    decrement_counter(&object().refcount, 1);
+    1
 }
 
 // ------------------------------------------------------------ address list
@@ -189,6 +206,12 @@ pub fn can_unload_now() -> bool {
         return false;
     }
     if lobby::lobby_refcount() > 1 {
+        return false;
+    }
+    let factory = factory_obj();
+    if factory.refcount.load(Ordering::SeqCst) > 1
+        || factory.server_locks.load(Ordering::SeqCst) > 0
+    {
         return false;
     }
     if transport::transport_active() {
@@ -481,8 +504,8 @@ pub struct FactoryVtbl {
 }
 
 pub struct FactoryObject {
-    #[allow(dead_code)]
     refcount: AtomicU32,
+    server_locks: AtomicU32,
 }
 
 static FACTORY: OnceLock<FactoryObject> = OnceLock::new();
@@ -490,6 +513,7 @@ static FACTORY: OnceLock<FactoryObject> = OnceLock::new();
 fn factory_obj() -> &'static FactoryObject {
     FACTORY.get_or_init(|| FactoryObject {
         refcount: AtomicU32::new(1),
+        server_locks: AtomicU32::new(0),
     })
 }
 
@@ -513,7 +537,7 @@ unsafe fn factory_qi_impl(_this: *mut c_void, iid: *const Guid, ppv: *mut *mut c
     }
     let iid_ref = unsafe { &*iid };
     if *iid_ref == IID_IUNKNOWN || *iid_ref == IID_ICLASSFACTORY {
-        factory_obj().refcount.fetch_add(1, Ordering::SeqCst);
+        increment_counter(&factory_obj().refcount);
         unsafe { *ppv = factory_ptr() };
         HResult::S_OK.0
     } else {
@@ -528,7 +552,7 @@ pub unsafe extern "system" fn factory_addref(_this: *mut c_void) -> u32 {
 }
 
 unsafe fn factory_addref_impl(_this: *mut c_void) -> u32 {
-    factory_obj().refcount.fetch_add(1, Ordering::SeqCst) + 1
+    increment_counter(&factory_obj().refcount)
 }
 
 pub unsafe extern "system" fn factory_release(_this: *mut c_void) -> u32 {
@@ -538,19 +562,7 @@ pub unsafe extern "system" fn factory_release(_this: *mut c_void) -> u32 {
 }
 
 unsafe fn factory_release_impl(_this: *mut c_void) -> u32 {
-    let f = factory_obj();
-    loop {
-        let cur = f.refcount.load(Ordering::SeqCst);
-        if cur <= 1 {
-            return 1;
-        }
-        if f.refcount
-            .compare_exchange(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-        {
-            return cur - 1;
-        }
-    }
+    decrement_counter(&factory_obj().refcount, 1)
 }
 
 pub unsafe extern "system" fn factory_lock_server(_this: *mut c_void, _lock: i32) -> u32 {
@@ -559,7 +571,13 @@ pub unsafe extern "system" fn factory_lock_server(_this: *mut c_void, _lock: i32
     catch_ffi(|| unsafe { factory_lock_server_impl(_this, _lock) })
 }
 
-unsafe fn factory_lock_server_impl(_this: *mut c_void, _lock: i32) -> u32 {
+unsafe fn factory_lock_server_impl(_this: *mut c_void, lock: i32) -> u32 {
+    let locks = &factory_obj().server_locks;
+    if lock != 0 {
+        increment_counter(locks);
+    } else {
+        decrement_counter(locks, 0);
+    }
     HResult::S_OK.0
 }
 
@@ -645,7 +663,7 @@ pub fn get_class_object(clsid: &Guid, iid: &Guid) -> Result<*mut c_void, u32> {
         return Err(0x8004_0111); // CLASS_E_CLASSNOTAVAILABLE
     }
     if *iid == IID_ICLASSFACTORY || *iid == IID_IUNKNOWN {
-        factory_obj().refcount.fetch_add(1, Ordering::SeqCst);
+        increment_counter(&factory_obj().refcount);
         Ok(factory_ptr())
     } else {
         Err(hresults::DPERR_NOINTERFACE.0)
@@ -729,5 +747,56 @@ mod tests {
         assert_eq!(caps.dw_max_players, 0x0001_0000);
         assert_eq!(caps.dw_max_local_players, 0x0001_0000);
         assert_eq!(caps.dw_flags, 0);
+    }
+
+    #[test]
+    fn com_reference_increments_do_not_wrap() {
+        let counter = AtomicU32::new(u32::MAX - 1);
+        assert_eq!(increment_counter(&counter), u32::MAX);
+        assert_eq!(increment_counter(&counter), u32::MAX);
+        assert_eq!(counter.load(Ordering::SeqCst), u32::MAX);
+        assert_eq!(decrement_counter(&counter, 1), u32::MAX);
+    }
+
+    #[test]
+    fn factory_references_and_server_locks_are_tracked() {
+        let factory = factory_obj();
+        let initial_refs = factory.refcount.load(Ordering::SeqCst);
+        let initial_locks = factory.server_locks.load(Ordering::SeqCst);
+
+        assert_eq!(
+            unsafe { factory_addref_impl(std::ptr::null_mut()) },
+            initial_refs.saturating_add(1)
+        );
+        assert_eq!(
+            factory.refcount.load(Ordering::SeqCst),
+            initial_refs.saturating_add(1)
+        );
+        assert!(!can_unload_now());
+        assert_eq!(
+            unsafe { factory_release_impl(std::ptr::null_mut()) },
+            initial_refs
+        );
+        assert_eq!(factory.refcount.load(Ordering::SeqCst), initial_refs);
+
+        assert_eq!(
+            unsafe { factory_lock_server_impl(std::ptr::null_mut(), 1) },
+            HResult::S_OK.0
+        );
+        assert_eq!(
+            factory.server_locks.load(Ordering::SeqCst),
+            initial_locks + 1
+        );
+        assert!(!can_unload_now());
+        assert_eq!(
+            unsafe { factory_lock_server_impl(std::ptr::null_mut(), 0) },
+            HResult::S_OK.0
+        );
+        assert_eq!(factory.server_locks.load(Ordering::SeqCst), initial_locks);
+        assert_eq!(
+            unsafe { factory_lock_server_impl(std::ptr::null_mut(), 0) },
+            HResult::S_OK.0
+        );
+        assert_eq!(factory.server_locks.load(Ordering::SeqCst), initial_locks);
     }
 }

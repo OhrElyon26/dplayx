@@ -8,10 +8,10 @@
 //! from Path A) — see EV-007.
 
 use std::ffi::c_void;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::OnceLock;
 
-use dplay_types::{Guid, HResult, guids, hresults};
+use dplay_types::{guids, hresults, Guid, HResult};
 use win32_abi::catch_ffi;
 
 pub type LobbyQiFn = unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> u32;
@@ -108,7 +108,7 @@ fn lobby_obj() -> &'static LobbyObject {
 }
 
 pub fn lobby_addref_count() -> u32 {
-    lobby_obj().refcount.fetch_add(1, Ordering::SeqCst) + 1
+    super::increment_counter(&lobby_obj().refcount)
 }
 
 pub fn lobby_refcount() -> u32 {
@@ -116,22 +116,9 @@ pub fn lobby_refcount() -> u32 {
 }
 
 fn lobby_release_count() -> u32 {
-    let o = lobby_obj();
-    loop {
-        let cur = o.refcount.load(Ordering::SeqCst);
-        if cur <= 1 {
-            return 1;
-        }
-        if o.refcount
-            .compare_exchange(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-        {
-            // COM contract: Release returns the new count (clamped >= 1
-            // here because the singleton floor is 1). Bug hunt EV-030:
-            // previously always returned 1.
-            return cur - 1;
-        }
-    }
+    // COM contract: Release returns the new count (clamped >= 1 here
+    // because the singleton floor is 1). EV-030: previously always 1.
+    super::decrement_counter(&lobby_obj().refcount, 1)
 }
 
 pub unsafe extern "system" fn lobby_qi(
