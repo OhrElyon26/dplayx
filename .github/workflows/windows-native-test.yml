@@ -262,7 +262,9 @@ jobs:
             [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
             public static void Click(int x, int y) {
               SetCursorPos(x, y);
+              System.Threading.Thread.Sleep(120);
               mouse_event(0x0002, 0, 0, 0, 0);
+              System.Threading.Thread.Sleep(80);
               mouse_event(0x0004, 0, 0, 0, 0);
             }
             public static void Foreground(IntPtr h) {
@@ -317,6 +319,9 @@ jobs:
             [Mouse]::Foreground($p.MainWindowHandle)
             Start-Sleep -Seconds 1
             [Mouse]::Click(850, 596)
+            Start-Sleep -Seconds 2
+            [Mouse]::Click(850, 596)
+            [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
             Start-Sleep -Seconds 10
             Shot "game-shot-mp1.png"
             rustc --edition 2024 -O --target i686-pc-windows-msvc evidence/tests/nettest-main.rs -o nettest.exe
