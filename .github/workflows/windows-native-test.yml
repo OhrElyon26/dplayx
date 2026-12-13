@@ -324,13 +324,16 @@ jobs:
           }
           echo "GAME_ALIVE_AFTER_START pid=$($p.Id)"
           if ($env:GAME_MODE -eq "multiplayer") {
-            echo "MODE=multiplayer: entering Multiplayer menu"
-            $p.Refresh()
-            [Mouse]::Foreground($p.MainWindowHandle)
+            echo "MODE=multiplayer: keyboard-nav to Multiplayer (Down x3 + Enter)"
             Start-Sleep -Seconds 1
-            [Mouse]::SetCursorPos(889, 553)
-            Start-Sleep -Milliseconds 700
-            [Mouse]::ClickSlow(889, 553)
+            [System.Windows.Forms.SendKeys]::SendWait("{DOWN}")
+            Start-Sleep -Milliseconds 400
+            [System.Windows.Forms.SendKeys]::SendWait("{DOWN}")
+            Start-Sleep -Milliseconds 400
+            [System.Windows.Forms.SendKeys]::SendWait("{DOWN}")
+            Start-Sleep -Milliseconds 600
+            Shot "game-shot-mp0.png"
+            [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
             Start-Sleep -Seconds 10
             Shot "game-shot-mp1.png"
             rustc --edition 2024 -O --target i686-pc-windows-msvc evidence/tests/nettest-main.rs -o nettest.exe
@@ -379,5 +382,6 @@ jobs:
             game-shot3.png
             game-shot-mp1.png
             game-shot-mp2.png
+            game-shot-mp0.png
             net-client.txt
           if-no-files-found: warn
