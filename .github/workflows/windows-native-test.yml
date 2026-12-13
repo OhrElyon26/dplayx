@@ -326,7 +326,7 @@ jobs:
           if ($env:GAME_MODE -eq "multiplayer") {
             echo "MODE=multiplayer: press-hold-release on Multiplayer (889,553)"
             Start-Sleep -Seconds 1
-            [Mouse]::ClickSlow(889, 553)
+            [Mouse]::ClickSlow(500, 550)
             Start-Sleep -Seconds 10
             Shot "game-shot-mp1.png"
             rustc --edition 2024 -O --target i686-pc-windows-msvc evidence/tests/nettest-main.rs -o nettest.exe
