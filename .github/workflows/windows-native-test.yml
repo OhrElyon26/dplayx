@@ -25,6 +25,11 @@ on:
         required: false
         default: "Stronghold Crusader.exe"
         type: string
+      game_mode:
+        description: "menu = title->main menu only; multiplayer = also enter Multiplayer menu and launch a DPX1 client process against the hosted session"
+        required: false
+        default: "menu"
+        type: string
   push:
     branches: [main]
 
@@ -242,6 +247,8 @@ jobs:
 
       - name: Launch game and prove it stays alive
         shell: powershell
+        env:
+          GAME_MODE: ${{ inputs.game_mode }}
         run: |
           Add-Type -AssemblyName System.Windows.Forms
           Add-Type -AssemblyName System.Drawing
@@ -298,6 +305,27 @@ jobs:
             exit 1
           }
           echo "GAME_ALIVE_AFTER_START pid=$($p.Id)"
+          if ($env:GAME_MODE -eq "multiplayer") {
+            echo "MODE=multiplayer: entering Multiplayer menu"
+            [Mouse]::Click(500, 550)
+            Start-Sleep -Seconds 10
+            Shot "game-shot-mp1.png"
+            rustc --edition 2024 -O --target i686-pc-windows-msvc evidence/tests/nettest-main.rs -o nettest.exe
+            $dllabs = "$PWD\target\i686-pc-windows-msvc\release\dplayx.dll"
+            $cp = Start-Process -FilePath "$PWD\nettest.exe" -ArgumentList "client", $dllabs -WorkingDirectory $env:GAME_DIR -RedirectStandardOutput "$PWD\net-client.txt" -PassThru
+            Start-Sleep -Seconds 40
+            Shot "game-shot-mp2.png"
+            echo "--- nettest client log ---"
+            Get-Content net-client.txt
+            $p.Refresh()
+            if ($p.HasExited) {
+              echo "GAME_EXITED_IN_MULTIPLAYER_MENU code=$($p.ExitCode)"
+              exit 1
+            }
+            echo "GAME_ALIVE_IN_MULTIPLAYER pid=$($p.Id) client_pid=$($cp.Id)"
+            $cp.Kill(); $p.Kill()
+            exit 0
+          }
           # Second instance from a COPY of the folder (run
           # 49082683390: same-folder launch hit the game's own
           # "already running" single-instance dialog).
@@ -323,4 +351,7 @@ jobs:
             game-shot1.png
             game-shot2.png
             game-shot3.png
+            game-shot-mp1.png
+            game-shot-mp2.png
+            net-client.txt
           if-no-files-found: warn
