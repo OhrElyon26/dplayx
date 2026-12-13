@@ -19,6 +19,7 @@ pub const DPSESSION_PASSWORDREQUIRED: u32 = 0x0000_0400;
 pub const DPPLAYER_LOCAL: u32 = 0x0000_0008; // == DPENUMPLAYERS_LOCAL / DPGROUP_LOCAL
 pub const DPENUMPLAYERS_LOCAL: u32 = 0x0000_0008;
 pub const DPENUMPLAYERS_REMOTE: u32 = 0x0000_0010;
+pub const DPENUMPLAYERS_GROUP: u32 = 0x0000_0020;
 pub const DPENUMSESSIONS_AVAILABLE: u32 = 0x0000_0001;
 pub const DPENUMSESSIONS_ALL: u32 = 0x0000_0002;
 pub const DPENUMSESSIONS_ASYNC: u32 = 0x0000_0010;
@@ -455,22 +456,37 @@ pub unsafe extern "system" fn destroy_player(_this: *mut c_void, id: u32) -> u32
 
 unsafe fn destroy_player_impl(_this: *mut c_void, id: u32) -> u32 {
     let removed = with_session(|s| {
-        if s.players.remove(&id).is_some() {
+        let state = s.state;
+        s.players.remove(&id).map(|p| {
             scrub_player_from_groups(s, id);
-            true
-        } else {
-            false
-        }
+            (p.local, state)
+        })
     });
-    if removed {
-        // EV-039: also forget the transport peer mapping (the LEAVE
-        // path already did). Without this, packets from the
-        // destroyed player's address keep resolving to the dead id
-        // (phantom sender) and a re-JOIN resurrects the dead id.
-        super::transport::forget_peer(id);
-        HResult::S_OK.0
-    } else {
-        hresults::DPERR_INVALIDPLAYER.0
+    match removed {
+        Some((was_local, state)) => {
+            // EV-039: also forget the transport peer mapping (the LEAVE
+            // path already did). Without this, packets from the
+            // destroyed player's address keep resolving to the dead id
+            // (phantom sender) and a re-JOIN resurrects the dead id.
+            let peer = super::transport::peer_addr(id);
+            super::transport::forget_peer(id);
+            // Round-4 hunt: propagate the destroy. A joined client's
+            // local DestroyPlayer never told the host (ghost player
+            // until Close), and a host-side destroy never told the
+            // other peers. destroy_group already replicated GroupDel.
+            if state == SessionState::Joined && was_local {
+                super::transport::notify_leave(id);
+            } else if state == SessionState::Hosting {
+                if let Some(except) = peer {
+                    super::transport::fanout_to_peers(
+                        &super::transport::encode_leave(id),
+                        Some(except),
+                    );
+                }
+            }
+            HResult::S_OK.0
+        }
+        None => hresults::DPERR_INVALIDPLAYER.0,
     }
 }
 
@@ -506,7 +522,8 @@ unsafe fn enum_players_impl(
     let want_local = flags & DPENUMPLAYERS_LOCAL != 0;
     let want_remote = flags & DPENUMPLAYERS_REMOTE != 0;
     let snapshot: Vec<(u32, String, u32, u32)> = with_session(|s| {
-        s.players
+        let mut rows: Vec<(u32, String, u32, u32)> = s
+            .players
             .iter()
             .filter(|(_, p)| {
                 (want_local == want_remote) || (want_local && p.local) || (want_remote && !p.local)
@@ -519,7 +536,18 @@ unsafe fn enum_players_impl(
                     p.flags | if p.local { DPPLAYER_LOCAL } else { 0 },
                 )
             })
-            .collect()
+            .collect();
+        // Round-4 hunt: DPENUMPLAYERS_GROUP enumerates groups too
+        // (type DPPLAYERTYPE_GROUP); previously groups were silently
+        // omitted from EnumPlayers regardless of the flag.
+        if flags & DPENUMPLAYERS_GROUP != 0 {
+            rows.extend(
+                s.groups
+                    .iter()
+                    .map(|(id, g)| group_snapshot_row(s, *id, g)),
+            );
+        }
+        rows
     });
     let cb: EnumPlayersCb = unsafe { std::mem::transmute_copy(&callback) };
     for (id, pname, ptype, pflags) in snapshot {
@@ -1354,6 +1382,14 @@ fn invoke_name_callbacks(
 
 /// B-09 group snapshot row: (id, name, DPPLAYERTYPE_GROUP, flags)
 /// with DPGROUP_LOCAL set when the group has a local member.
+/// LOCAL/REMOTE enumeration filter shared by EnumPlayers/EnumGroups:
+/// both bits set or neither = all rows.
+fn local_remote_match(flags: u32, is_local: bool) -> bool {
+    let want_local = flags & DPENUMPLAYERS_LOCAL != 0;
+    let want_remote = flags & DPENUMPLAYERS_REMOTE != 0;
+    want_local == want_remote || (want_local && is_local) || (want_remote && !is_local)
+}
+
 fn group_snapshot_row(s: &SessionInner, id: u32, g: &GroupInfo) -> (u32, String, u32, u32) {
     let has_local = g
         .members
@@ -1395,12 +1431,13 @@ unsafe fn enum_groups_impl(
     _guid: *const Guid,
     callback: *mut c_void,
     ctx: *mut c_void,
-    _flags: u32,
+    flags: u32,
 ) -> u32 {
     let snapshot: Vec<(u32, String, u32, u32)> = with_session(|s| {
         s.groups
             .iter()
             .map(|(id, g)| group_snapshot_row(s, *id, g))
+            .filter(|(_, _, _, f)| local_remote_match(flags, f & DPPLAYER_LOCAL != 0))
             .collect()
     });
     invoke_name_callbacks(callback, ctx, snapshot)
@@ -1425,7 +1462,7 @@ unsafe fn enum_group_players_impl(
     _guid: *const Guid,
     callback: *mut c_void,
     ctx: *mut c_void,
-    _flags: u32,
+    flags: u32,
 ) -> u32 {
     let snapshot = with_session(|s| {
         let g = s.groups.get(&group)?;
@@ -1433,6 +1470,7 @@ unsafe fn enum_group_players_impl(
             g.members
                 .iter()
                 .filter_map(|pid| s.players.get(pid).map(|p| player_snapshot_row(*pid, p)))
+                .filter(|(_, _, _, f)| local_remote_match(flags, f & DPPLAYER_LOCAL != 0))
                 .collect::<Vec<_>>(),
         )
     });
@@ -2288,7 +2326,7 @@ unsafe fn enum_groups_in_group_impl(
     _guid: *const Guid,
     callback: *mut c_void,
     ctx: *mut c_void,
-    _flags: u32,
+    flags: u32,
 ) -> u32 {
     let exists = with_session(|s| s.groups.contains_key(&group));
     if !exists {
@@ -2299,6 +2337,7 @@ unsafe fn enum_groups_in_group_impl(
             .iter()
             .filter(|(_, g)| g.parent == group)
             .map(|(id, g)| group_snapshot_row(s, *id, g))
+            .filter(|(_, _, _, f)| local_remote_match(flags, f & DPPLAYER_LOCAL != 0))
             .collect()
     });
     invoke_name_callbacks(callback, ctx, snapshot)
@@ -4838,6 +4877,169 @@ mod tests {
         };
         assert_eq!(hr, HResult::S_OK.0);
         assert_eq!(SEEN_TYPE.load(Ordering::SeqCst), 1); // DPPLAYERTYPE_PLAYER
+    }
+
+    fn seen_rows() -> &'static std::sync::Mutex<Vec<(u32, u32)>> {
+        static R: std::sync::OnceLock<std::sync::Mutex<Vec<(u32, u32)>>> =
+            std::sync::OnceLock::new();
+        R.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+    }
+
+    unsafe extern "system" fn record_row(
+        id: u32,
+        ty: u32,
+        _n: *const DpName,
+        _f: u32,
+        _c: *mut c_void,
+    ) -> i32 {
+        seen_rows().lock().unwrap().push((id, ty));
+        1
+    }
+
+    fn insert_test_group(id: u32, member: u32) {
+        with_session(|s| {
+            let mut members = std::collections::BTreeSet::new();
+            members.insert(member);
+            s.groups.insert(
+                id,
+                GroupInfo {
+                    name: format!("G{id}"),
+                    data: Vec::new(),
+                    parent: 0,
+                    members,
+                    owner: 1,
+                    flags: 0,
+                    connection: Vec::new(),
+                },
+            );
+        });
+    }
+
+    #[test]
+    fn enum_players_group_flag_includes_groups() {
+        let _g = session_test_guard();
+        crate::transport::stop();
+        with_session(|s| s.reset(SessionState::Hosting));
+        insert_player_with_id(1, "Host".to_string());
+        with_session(|s| {
+            s.players.get_mut(&1).unwrap().local = true;
+            s.queue.clear();
+            s.queued_bytes = 0;
+        });
+        insert_test_group(7, 1);
+        let cb = record_row as *const () as usize as *mut c_void;
+        let run = |flags: u32| {
+            seen_rows().lock().unwrap().clear();
+            let hr = unsafe {
+                enum_players_impl(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    cb,
+                    std::ptr::null_mut(),
+                    flags,
+                )
+            };
+            assert_eq!(hr, HResult::S_OK.0);
+            seen_rows().lock().unwrap().clone()
+        };
+        // Without the GROUP bit only the player row appears.
+        assert_eq!(run(0), vec![(1, DPPLAYERTYPE_PLAYER)]);
+        // With DPENUMPLAYERS_GROUP the group appears as type GROUP.
+        assert_eq!(
+            run(DPENUMPLAYERS_GROUP),
+            vec![(1, DPPLAYERTYPE_PLAYER), (7, DPPLAYERTYPE_GROUP)]
+        );
+        with_session(|s| s.reset(SessionState::Idle));
+    }
+
+    #[test]
+    fn enum_groups_local_remote_filter() {
+        let _g = session_test_guard();
+        crate::transport::stop();
+        with_session(|s| s.reset(SessionState::Hosting));
+        insert_player_with_id(1, "Host".to_string());
+        insert_player_with_id(2, "Guest".to_string());
+        with_session(|s| {
+            s.players.get_mut(&1).unwrap().local = true;
+            s.queue.clear();
+            s.queued_bytes = 0;
+        });
+        insert_test_group(7, 1); // local member
+        insert_test_group(8, 2); // remote member only
+        let cb = record_row as *const () as usize as *mut c_void;
+        let run_groups = |flags: u32| {
+            seen_rows().lock().unwrap().clear();
+            let hr = unsafe {
+                enum_groups_impl(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    cb,
+                    std::ptr::null_mut(),
+                    flags,
+                )
+            };
+            assert_eq!(hr, HResult::S_OK.0);
+            seen_rows().lock().unwrap().clone()
+        };
+        assert_eq!(run_groups(0).len(), 2);
+        assert_eq!(run_groups(DPENUMPLAYERS_LOCAL), vec![(7, DPPLAYERTYPE_GROUP)]);
+        assert_eq!(run_groups(DPENUMPLAYERS_REMOTE), vec![(8, DPPLAYERTYPE_GROUP)]);
+        with_session(|s| s.reset(SessionState::Idle));
+    }
+
+    #[test]
+    fn destroy_player_propagates_leave() {
+        let _g = session_test_guard();
+        use std::net::UdpSocket;
+        use std::time::Duration;
+        fn recv_leave_id(l: &UdpSocket, ms: u64) -> Option<u32> {
+            l.set_read_timeout(Some(Duration::from_millis(ms))).ok()?;
+            let mut buf = [0u8; 64];
+            let (n, _) = l.recv_from(&mut buf).ok()?;
+            if n >= 9 && &buf[0..4] == b"DPX1" && buf[4] == 6 {
+                Some(u32::from_le_bytes(buf[5..9].try_into().unwrap()))
+            } else {
+                None
+            }
+        }
+        // Joined client: destroying the local player tells the host.
+        crate::transport::stop();
+        with_session(|s| s.reset(SessionState::Joined));
+        insert_player_with_id(2, "Guest".to_string());
+        with_session(|s| {
+            s.players.get_mut(&2).unwrap().local = true;
+            s.queue.clear();
+            s.queued_bytes = 0;
+        });
+        let listener = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        crate::transport::test_set_socket(sender);
+        crate::transport::test_set_host_addr(listener.local_addr().unwrap());
+        let hr = unsafe { destroy_player(std::ptr::null_mut(), 2) };
+        assert_eq!(hr, HResult::S_OK.0);
+        assert_eq!(recv_leave_id(&listener, 2000), Some(2));
+        // Hosting side: destroying a peer fans LEAVE out to other peers.
+        crate::transport::stop();
+        with_session(|s| s.reset(SessionState::Hosting));
+        insert_player_with_id(1, "Host".to_string());
+        insert_player_with_id(2, "Guest".to_string());
+        insert_player_with_id(3, "Third".to_string());
+        with_session(|s| {
+            s.queue.clear();
+            s.queued_bytes = 0;
+        });
+        let dead_listener = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer_listener = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        crate::transport::test_set_socket(sender);
+        crate::transport::test_insert_peer(2, dead_listener.local_addr().unwrap());
+        crate::transport::test_insert_peer(3, peer_listener.local_addr().unwrap());
+        let hr = unsafe { destroy_player(std::ptr::null_mut(), 2) };
+        assert_eq!(hr, HResult::S_OK.0);
+        assert_eq!(recv_leave_id(&peer_listener, 2000), Some(2));
+        assert_eq!(recv_leave_id(&dead_listener, 300), None);
+        crate::transport::stop();
+        with_session(|s| s.reset(SessionState::Idle));
     }
 
     #[test]

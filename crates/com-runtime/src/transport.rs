@@ -995,6 +995,20 @@ pub fn forget_peer(id: u32) {
     lock().peers.remove(&id);
 }
 
+pub fn peer_addr(id: u32) -> Option<SocketAddr> {
+    lock().peers.get(&id).copied()
+}
+
+/// Tell the host this endpoint's player is gone (DestroyPlayer on a
+/// joined client): without it the host keeps a ghost player until
+/// Close (round-4 hunt; destroy_group already replicated GroupDel).
+pub fn notify_leave(id: u32) {
+    let g = lock();
+    if let (Some(sock), Some(host)) = (g.socket.as_ref(), g.host_addr) {
+        let _ = sock.send_to(&encode_leave(id), host);
+    }
+}
+
 /// Record the password from the joining session desc (EV-041);
 /// sent with the next JOIN. Cleared by stop().
 pub fn set_join_password(password: &[u8]) {
@@ -1015,6 +1029,11 @@ pub(crate) fn test_set_socket(sock: std::net::UdpSocket) {
 #[cfg(test)]
 pub(crate) fn test_insert_peer(id: u32, addr: std::net::SocketAddr) {
     lock().peers.insert(id, addr);
+}
+
+#[cfg(test)]
+pub(crate) fn test_set_host_addr(addr: std::net::SocketAddr) {
+    lock().host_addr = Some(addr);
 }
 
 #[cfg(test)]
