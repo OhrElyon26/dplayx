@@ -189,6 +189,12 @@ jobs:
           rustc --edition 2024 -O scripts/build/fix-export-ordinals.rs -o fix-export-ordinals.exe
           ./fix-export-ordinals.exe target/i686-pc-windows-msvc/release/dplayx.dll
 
+      - name: Cache game installer
+        uses: actions/cache@v4
+        with:
+          path: game-setup.exe
+          key: game-setup-703571168-986153b2
+
       - name: Download game installer (Yandex public link)
         shell: powershell
         env:
@@ -196,6 +202,11 @@ jobs:
           GAME_PATH: ${{ inputs.game_path }}
         run: |
           $ErrorActionPreference = 'Stop'
+          if ((Test-Path game-setup.exe) -and ((Get-Item game-setup.exe).Length -eq 703571168)) {
+            echo "installer already cached at full size, skipping Yandex download"
+            Get-Item game-setup.exe | Select-Object Name, Length
+            exit 0
+          }
           $pub = [uri]::EscapeDataString($env:GAME_URL)
           $list = Invoke-RestMethod -Uri "https://cloud-api.yandex.net/v1/disk/public/resources?public_key=$pub&limit=20"
           $base = Split-Path $env:GAME_PATH -Leaf
