@@ -93,8 +93,13 @@ behavior; “Pending” = needs the stated evidence/environment.
     (identity/exports/ordinals) is verified; runtime behavior
     comparisons beyond the archive-probed values remain pending a
     suitable legacy Windows environment (F16).
-13. No commercial application has been exercised against this DLL
-    yet (harness-only testing). Application compatibility Unknown.
+13. Commercial application exercised at menu level only: Stronghold
+    Crusader Extreme HD (GOG, user's own copy) launched on genuine
+    Windows (windows-latest CI run 49080437130) with our dplayx.dll
+    beside the exe reached its interactive title menu and stayed
+    alive (EV-061, evidence/tests/phase25-game-menu.jpg). Gameplay
+    and multiplayer sessions are not yet driven (input automation
+    pending); broader application compatibility remains Unknown.
 14. No Windows performance baselines (PERF-001/002 blocked).
 15. Clean-machine install test pending (OPS-002). Registration-level
     install/unregister is Wine-verified (EV-037); full clean-machine

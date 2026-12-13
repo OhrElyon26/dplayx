@@ -1,0 +1,32 @@
+Phase 25 real-game smoke test (EV-061) — 2026-12-13
+Game: Stronghold Crusader Extreme HD 1.41(a) (GOG installer, user's
+own copy; setup_stronghold_crusader_extreme_hd_1.41(a)_(45299).exe,
+703571168 bytes, MD5 986153b291c573b0abc70b97f81b5b91 verified against
+the source folder checksums.md5).
+Both game executables import DPLAYX.dll (verified by strings).
+
+Environment: GitHub Actions windows-latest (genuine Windows),
+dispatch run 49080437130, job game-smoke, all steps success:
+clone -> MSVC i686 build of dplayx.dll + oracle ordinals ->
+Yandex public-link download (PowerShell listing -> direct file URL;
+took ~17 min, Yandex throttling) -> innoextract extraction to
+C:\Games\SHC (silent GUI install had hung >10 min on run
+49078436836, cancelled) -> our dplayx.dll copied beside the game
+exe -> launch "Stronghold Crusader.exe", alive check at 45 s and
+65 s, screenshots captured.
+
+Result: process stayed alive; screenshot shows the game's
+interactive title-entry menu ("Enter Your Title" / "Lord Crusader"
+/ "Start Game") rendered correctly. Reduced copy:
+evidence/tests/phase25-game-menu.jpg (original PNG sha256
+9dfd1211e727773586f2878a45b1ecb25f5d067ffbe41afbcf197922f55ee82a,
+CI artifact game-smoke-evidence).
+
+Wine control (same day, innoextracted folder + our DLL under Wine
+9.0): game crashes with page fault write-to-NULL at 00454C0F
+identically with Wine's builtin dplayx.dll (byte-identical crash
+screenshots) — Wine environment limitation (unregistered install),
+not a dplayx.dll defect. Genuine-Windows CI is the referee path.
+
+Not yet exercised: gameplay beyond the title screen, multiplayer
+session (DirectPlay lobby/join path in anger), audio/input.
