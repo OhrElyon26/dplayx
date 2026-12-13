@@ -265,14 +265,20 @@ jobs:
           }
           echo "GAME_ALIVE pid=$($p.Id)"
           # Drive past the title-entry screen (1920x1080 layout from
-          # run 49080437130): click the title field, replace text,
-          # click Start Game, then capture the main menu.
+          # run 49080437130; clicks refined from run 49082683390
+          # screenshots: Ctrl+A does not select in the game's custom
+          # field — clear with End+Backspaces; button center y~670).
           [Mouse]::Click(960, 505)
           Start-Sleep -Milliseconds 500
-          [System.Windows.Forms.SendKeys]::SendWait("^a")
+          [System.Windows.Forms.SendKeys]::SendWait("{END}")
+          for ($i = 0; $i -lt 30; $i++) {
+            [System.Windows.Forms.SendKeys]::SendWait("{BACKSPACE}")
+          }
           [System.Windows.Forms.SendKeys]::SendWait("DevLord")
           Start-Sleep -Seconds 1
-          [Mouse]::Click(960, 615)
+          [Mouse]::Click(960, 670)
+          Start-Sleep -Milliseconds 500
+          [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
           Start-Sleep -Seconds 15
           Shot "game-shot2.png"
           $p.Refresh()
@@ -281,9 +287,11 @@ jobs:
             exit 1
           }
           echo "GAME_ALIVE_AFTER_START pid=$($p.Id)"
-          # Second instance (multiplayer prerequisite): both copies
-          # must be able to run side by side with our DLL.
-          $p2 = Start-Process -FilePath $env:GAME_EXE_PATH -WorkingDirectory $env:GAME_DIR -PassThru
+          # Second instance from a COPY of the folder (run
+          # 49082683390: same-folder launch hit the game's own
+          # "already running" single-instance dialog).
+          Copy-Item -Recurse -Force $env:GAME_DIR C:\Games\SHC2
+          $p2 = Start-Process -FilePath "C:\Games\SHC2\$env:GAME_EXE" -WorkingDirectory C:\Games\SHC2 -PassThru
           Start-Sleep -Seconds 25
           Shot "game-shot3.png"
           $p.Refresh(); $p2.Refresh()
