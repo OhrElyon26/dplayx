@@ -189,18 +189,23 @@ jobs:
           ./fix-export-ordinals.exe target/i686-pc-windows-msvc/release/dplayx.dll
 
       - name: Download game installer (Yandex public link)
-        shell: bash
+        shell: powershell
         env:
           GAME_URL: ${{ inputs.game_url }}
           GAME_PATH: ${{ inputs.game_path }}
         run: |
-          set -e
-          RESP=$(curl -s -G "https://cloud-api.yandex.net/v1/disk/public/resources/download" --data-urlencode "public_key=${GAME_URL}" --data-urlencode "path=${GAME_PATH}")
-          echo "$RESP" | head -c 300; echo
-          HREF=$(echo "$RESP" | sed -n 's/.*"href"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
-          test -n "$HREF"
-          curl -L -o game-setup.exe "$HREF"
-          ls -la game-setup.exe
+          $ErrorActionPreference = 'Stop'
+          $pub = [uri]::EscapeDataString($env:GAME_URL)
+          $list = Invoke-RestMethod -Uri "https://cloud-api.yandex.net/v1/disk/public/resources?public_key=$pub&limit=20"
+          $base = Split-Path $env:GAME_PATH -Leaf
+          echo "items: $($list._embedded.items.Count)"
+          $list._embedded.items | ForEach-Object { echo "item: $($_.name) size=$($_.size)" }
+          $item = $list._embedded.items | Where-Object { $_.name -eq $base }
+          if (-not $item) { throw "installer '$base' not in listing" }
+          if (-not $item.file) { throw "no direct file url for '$base'" }
+          echo "downloading via direct file url..."
+          Invoke-WebRequest -Uri $item.file -OutFile game-setup.exe
+          Get-Item game-setup.exe | Select-Object Name, Length
 
       - name: Silent-install game and drop in our DLL
         shell: bash
