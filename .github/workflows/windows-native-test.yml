@@ -302,7 +302,8 @@ jobs:
           # 49082683390: same-folder launch hit the game's own
           # "already running" single-instance dialog).
           Copy-Item -Recurse -Force $env:GAME_DIR C:\Games\SHC2
-          $p2 = Start-Process -FilePath "C:\Games\SHC2\$env:GAME_EXE" -WorkingDirectory C:\Games\SHC2 -PassThru
+          $gameExeLeaf = Split-Path $env:GAME_EXE_PATH -Leaf
+          $p2 = Start-Process -FilePath "C:\Games\SHC2\$gameExeLeaf" -WorkingDirectory C:\Games\SHC2 -PassThru
           Start-Sleep -Seconds 25
           Shot "game-shot3.png"
           $p.Refresh(); $p2.Refresh()
