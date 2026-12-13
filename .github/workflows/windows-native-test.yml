@@ -167,12 +167,13 @@ jobs:
 
   # Manual real-game smoke test (workflow_dispatch only, URL passed
   # at dispatch time — no game file or URL is committed to the repo).
-  # Silent-installs the user's own game copy, drops our CI-built
-  # dplayx.dll beside the game exe, launches it, and proves the
-  # process stays alive (screenshot artifact). Wine control test
-  # 2026-12-13: Stronghold Crusader crashes identically under Wine
-  # with builtin and our DLL (needs a registered install), hence
-  # the genuine-Windows path here.
+  # Downloads the user's own game copy, extracts it (Inno/GOG via
+  # innoextract — silent GUI install hung on runner 49078436836),
+  # drops our CI-built dplayx.dll beside the game exe, launches it,
+  # and proves the process stays alive (screenshot artifact). Wine
+  # control test 2026-12-13: Stronghold Crusader crashes identically
+  # under Wine with builtin and our DLL (needs a properly registered
+  # install or genuine Windows), hence the genuine-Windows path here.
   game-smoke:
     if: github.event_name == 'workflow_dispatch' && inputs.game_url != ''
     runs-on: windows-latest
@@ -207,17 +208,26 @@ jobs:
           Invoke-WebRequest -Uri $item.file -OutFile game-setup.exe
           Get-Item game-setup.exe | Select-Object Name, Length
 
-      - name: Silent-install game and drop in our DLL
-        shell: bash
+      - name: Extract game and drop in our DLL
+        shell: powershell
         env:
           GAME_EXE: ${{ inputs.game_exe }}
         run: |
-          set -e
-          ./game-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="C:\\Games\\SHC" || ./game-setup.exe /SILENT /SUPPRESSMSGBOXES /NORESTART /DIR="C:\\Games\\SHC"
-          ls "C:/Games/SHC" | head -n 20
-          cp target/i686-pc-windows-msvc/release/dplayx.dll "C:/Games/SHC/dplayx.dll"
-          echo "GAME_EXE_PATH=C:\\Games\\SHC\\${GAME_EXE}" >> "$GITHUB_ENV"
-          echo "GAME_DIR=C:\\Games\\SHC" >> "$GITHUB_ENV"
+          $ErrorActionPreference = 'Stop'
+          # GOG installers are Inno Setup: extract directly instead of
+          # running the GUI installer (silent install hung >10 min on
+          # the runner at 49078436836 — likely a wizard prompt).
+          Invoke-WebRequest -Uri "https://github.com/dscharrer/innoextract/releases/download/1.9/innoextract-1.9-windows.zip" -OutFile innoextract.zip
+          Expand-Archive innoextract.zip -DestinationPath innoextract-bin -Force
+          $ix = (Get-ChildItem -Recurse -Filter innoextract.exe | Select-Object -First 1).FullName
+          echo "innoextract: $ix"
+          New-Item -ItemType Directory -Force -Path C:\Games\SHC | Out-Null
+          & $ix -d C:\Games\SHC game-setup.exe
+          if ($LASTEXITCODE -ne 0) { throw "innoextract failed: $LASTEXITCODE" }
+          Get-ChildItem C:\Games\SHC | Select-Object -First 20 Name
+          Copy-Item target\i686-pc-windows-msvc\release\dplayx.dll C:\Games\SHC\dplayx.dll -Force
+          Add-Content $env:GITHUB_ENV "GAME_EXE_PATH=C:\Games\SHC\$env:GAME_EXE"
+          Add-Content $env:GITHUB_ENV "GAME_DIR=C:\Games\SHC"
 
       - name: Launch game and prove it stays alive
         shell: powershell
