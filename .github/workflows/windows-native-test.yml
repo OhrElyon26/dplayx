@@ -258,10 +258,16 @@ jobs:
           public static class Mouse {
             [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
             [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint dx, uint dy, uint d, int e);
+            [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+            [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
             public static void Click(int x, int y) {
               SetCursorPos(x, y);
               mouse_event(0x0002, 0, 0, 0, 0);
               mouse_event(0x0004, 0, 0, 0, 0);
+            }
+            public static void Foreground(IntPtr h) {
+              ShowWindow(h, 9);
+              SetForegroundWindow(h);
             }
           }
           "@
@@ -307,13 +313,19 @@ jobs:
           echo "GAME_ALIVE_AFTER_START pid=$($p.Id)"
           if ($env:GAME_MODE -eq "multiplayer") {
             echo "MODE=multiplayer: entering Multiplayer menu"
-            [Mouse]::Click(500, 550)
+            $p.Refresh()
+            [Mouse]::Foreground($p.MainWindowHandle)
+            Start-Sleep -Seconds 1
+            [Mouse]::Click(850, 596)
             Start-Sleep -Seconds 10
             Shot "game-shot-mp1.png"
             rustc --edition 2024 -O --target i686-pc-windows-msvc evidence/tests/nettest-main.rs -o nettest.exe
             $dllabs = "$PWD\target\i686-pc-windows-msvc\release\dplayx.dll"
             $cp = Start-Process -FilePath "$PWD\nettest.exe" -ArgumentList "client", $dllabs -WorkingDirectory $env:GAME_DIR -RedirectStandardOutput "$PWD\net-client.txt" -PassThru
             Start-Sleep -Seconds 40
+            $p.Refresh()
+            [Mouse]::Foreground($p.MainWindowHandle)
+            Start-Sleep -Seconds 1
             Shot "game-shot-mp2.png"
             echo "--- nettest client log ---"
             Get-Content net-client.txt
