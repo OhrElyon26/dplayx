@@ -87,12 +87,14 @@ behavior; “Pending” = needs the stated evidence/environment.
 
 ## Verification limitations (evidence gaps, not code defects)
 
-12. Oracle runtime differential inconclusive: the Microsoft binary
-    cannot initialize under Wine (no registered service providers)
-    and CI runner images lack System32\\dplayx.dll. Static parity
-    (identity/exports/ordinals) is verified; runtime behavior
-    comparisons beyond the archive-probed values remain pending a
-    suitable legacy Windows environment (F16).
+12. Oracle runtime differential partial: executed on the
+    self-hosted oracle PC (EV-052..054, phase22) with retained
+    divergences (items 17-19). Wine and hosted-CI differentials
+    remain unavailable (Microsoft binary cannot initialize under
+    Wine, no registered service providers; CI images lack
+    System32\dplayx.dll); static parity (identity/exports/
+    ordinals) is verified. A repeat differential needs the
+    legacy Windows oracle environment (P2/F16).
 13. Commercial application exercised at menu level only: Stronghold
     Crusader Extreme HD (GOG, user's own copy) launched on genuine
     Windows (windows-latest CI run 49080437130) with our dplayx.dll
@@ -100,7 +102,11 @@ behavior; “Pending” = needs the stated evidence/environment.
     alive (EV-061, evidence/tests/phase25-game-menu.jpg). Gameplay
     and multiplayer sessions are not yet driven (input automation
     pending); broader application compatibility remains Unknown.
-14. No Windows performance baselines (PERF-001/002 blocked).
+14. Windows performance baselines are recorded for ours on
+    windows-latest (EV-056) and for both sides on the oracle PC
+    (phase22, EV-054); REQ-PERF-001/002 remain Draft-partial
+    pending G-review, and oracle perf on hosted images is
+    unmeasured.
 15. Clean-machine install test pending (OPS-002). Registration-level
     install/unregister is Wine-verified (EV-037); full clean-machine
     deployment (copy DLL, register, run game) is not yet executed.

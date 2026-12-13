@@ -1,11 +1,12 @@
 //! COM runtime for DPlayX Rust (Blueprint Phase 9 foundation, DOC-005 §2–3).
 //!
-//! Foundation scope plus Phase 10 slice 1: singleton DirectPlay object
-//! with QueryInterface/AddRef/Release, class factory, size-probe contracts
-//! (slots 14/18/19), local session/player lifecycle (slots 4/6/9/12/21-24/
-//! 31/35), and a minimal lobby object with a real EnumAddress (slot 5).
-//! Remaining slots are arity-correct DPERR_UNSUPPORTED stubs (generated
-//! stubs in `vtable4a`) until their implementations land.
+//! Singleton DirectPlay object with QueryInterface/AddRef/Release,
+//! class factory, size-probe contracts (slots 14/18/19), full local
+//! session/player/group lifecycle, messaging, and a lobby object
+//! with a real EnumAddress (slot 5). All 53 IDirectPlay4A slots are
+//! implemented in DP_VTABLE (0 stub call sites; the generated
+//! `vtable4a::stubs` module is dead code). Lobby slots 19+ remain
+//! arity-correct E_NOTIMPL stubs pending oracle evidence (EV-051).
 
 #![allow(unknown_lints, clippy::missing_safety_doc)] // FFI surface safety contracts are in DOC-005 §1; per-fn docs would duplicate the ICD
 

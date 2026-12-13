@@ -6,8 +6,10 @@
 //! archive-observed behavior). DirectPlayLobbyCreateA/W instantiate the
 //! same singleton lobby object as the class factory (EV-035; previously
 //! DPERR_UNSUPPORTED stubs).
-//! All other vtable slots are arity-correct stubs except QI/AddRef/Release
-//! and the slot 14/18/19 size-probe contracts (com-runtime).
+//! All 53 IDirectPlay4A vtable slots are implemented by com-runtime
+//! (DP_VTABLE, 0 stub call sites), including QI/AddRef/Release and
+//! the slot 14/18/19 size-probe contracts. Lobby slots 19+ remain
+//! arity-correct E_NOTIMPL stubs pending oracle evidence (EV-051).
 
 #![allow(unknown_lints, clippy::missing_safety_doc)] // FFI safety contracts are in DOC-005 §1
 
