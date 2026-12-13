@@ -232,25 +232,67 @@ jobs:
       - name: Launch game and prove it stays alive
         shell: powershell
         run: |
-          $p = Start-Process -FilePath $env:GAME_EXE_PATH -WorkingDirectory $env:GAME_DIR -PassThru
-          Start-Sleep -Seconds 45
           Add-Type -AssemblyName System.Windows.Forms
           Add-Type -AssemblyName System.Drawing
-          $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-          $bmp = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
-          $g = [System.Drawing.Graphics]::FromImage($bmp)
-          $g.CopyFromScreen($bounds.X, $bounds.Y, 0, 0, $bmp.Size)
-          $bmp.Save("$PWD\game-shot1.png")
+          Add-Type @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class Mouse {
+            [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+            [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint dx, uint dy, uint d, int e);
+            public static void Click(int x, int y) {
+              SetCursorPos(x, y);
+              mouse_event(0x0002, 0, 0, 0, 0);
+              mouse_event(0x0004, 0, 0, 0, 0);
+            }
+          }
+          "@
+          function Shot($name) {
+            $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $g.CopyFromScreen($bounds.X, $bounds.Y, 0, 0, $bmp.Size)
+            $bmp.Save("$PWD\$name")
+            $g.Dispose(); $bmp.Dispose()
+          }
+          $p = Start-Process -FilePath $env:GAME_EXE_PATH -WorkingDirectory $env:GAME_DIR -PassThru
+          Start-Sleep -Seconds 45
+          Shot "game-shot1.png"
           $p.Refresh()
           if ($p.HasExited) {
             echo "GAME_EXITED code=$($p.ExitCode)"
             exit 1
           }
           echo "GAME_ALIVE pid=$($p.Id)"
-          Start-Sleep -Seconds 20
-          $g.CopyFromScreen($bounds.X, $bounds.Y, 0, 0, $bmp.Size)
-          $bmp.Save("$PWD\game-shot2.png")
-          $p.Kill()
+          # Drive past the title-entry screen (1920x1080 layout from
+          # run 49080437130): click the title field, replace text,
+          # click Start Game, then capture the main menu.
+          [Mouse]::Click(960, 505)
+          Start-Sleep -Milliseconds 500
+          [System.Windows.Forms.SendKeys]::SendWait("^a")
+          [System.Windows.Forms.SendKeys]::SendWait("DevLord")
+          Start-Sleep -Seconds 1
+          [Mouse]::Click(960, 615)
+          Start-Sleep -Seconds 15
+          Shot "game-shot2.png"
+          $p.Refresh()
+          if ($p.HasExited) {
+            echo "GAME_EXITED_AFTER_START code=$($p.ExitCode)"
+            exit 1
+          }
+          echo "GAME_ALIVE_AFTER_START pid=$($p.Id)"
+          # Second instance (multiplayer prerequisite): both copies
+          # must be able to run side by side with our DLL.
+          $p2 = Start-Process -FilePath $env:GAME_EXE_PATH -WorkingDirectory $env:GAME_DIR -PassThru
+          Start-Sleep -Seconds 25
+          Shot "game-shot3.png"
+          $p.Refresh(); $p2.Refresh()
+          if ($p.HasExited -or $p2.HasExited) {
+            echo "SECOND_INSTANCE_FAILED first_exited=$($p.HasExited) second_exited=$($p2.HasExited)"
+            exit 1
+          }
+          echo "TWO_INSTANCES_ALIVE pids=$($p.Id),$($p2.Id)"
+          $p.Kill(); $p2.Kill()
 
       - name: Upload game evidence
         if: always()
@@ -260,4 +302,5 @@ jobs:
           path: |
             game-shot1.png
             game-shot2.png
+            game-shot3.png
           if-no-files-found: warn

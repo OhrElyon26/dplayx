@@ -634,6 +634,55 @@ fn main() {
         let hr = close_fn(obj);
         check(&format!("s3 final Close hr={hr:#x}"), hr == 0);
 
+        // Lobby flow (round-5 completion): DirectPlayLobbyCreateA ->
+        // QI(IID_IUnknown) -> EnumAddress over the captured
+        // EnumConnections blob. Exercises dll export + lobby object
+        // on genuine Windows CI.
+        {
+            type LobbyCreateFn =
+                unsafe extern "system" fn(*const G, *mut *mut u8, *mut u8, *mut u8, u32) -> u32;
+            type EnumAddrFn =
+                unsafe extern "system" fn(*mut u8, *mut u8, *const u8, u32, *mut u8) -> u32;
+            const IID_UNKNOWN: G = g(0x0000_0000, 0x0000, 0x0000, [0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]);
+            let lcreate: LobbyCreateFn = std::mem::transmute(GetProcAddress(
+                dll,
+                b"DirectPlayLobbyCreateA\0".as_ptr(),
+            ));
+            let mut lobby: *mut u8 = std::ptr::null_mut();
+            let hr = lcreate(std::ptr::null(), &mut lobby, std::ptr::null_mut(), std::ptr::null_mut(), 0);
+            check(
+                &format!("lobby DirectPlayLobbyCreateA hr={hr:#x} ptr={lobby:p}"),
+                hr == 0 && !lobby.is_null(),
+            );
+            if !lobby.is_null() {
+                let qi: QiFn = slot(lobby, 0);
+                let mut unk: *mut u8 = std::ptr::null_mut();
+                let hr = qi(lobby, &IID_UNKNOWN, &mut unk);
+                check(
+                    &format!("lobby QI(IUnknown) hr={hr:#x} ptr={unk:p}"),
+                    hr == 0 && !unk.is_null(),
+                );
+                let ea: EnumAddrFn = slot(lobby, 5);
+                ADDR_COUNT.store(0, Ordering::SeqCst);
+                let mut blob = CONN_BLOB.lock().map(|g| g.clone()).unwrap_or_default();
+                let hr = if blob.is_empty() {
+                    0x8007_0057
+                } else {
+                    ea(lobby, enum_addr_cb as *mut u8, blob.as_mut_ptr(), blob.len() as u32, std::ptr::null_mut())
+                };
+                check(
+                    &format!(
+                        "lobby EnumAddress hr={hr:#x} count={} blob={}",
+                        ADDR_COUNT.load(Ordering::SeqCst),
+                        blob.len()
+                    ),
+                    hr == 0 && ADDR_COUNT.load(Ordering::SeqCst) >= 1,
+                );
+                let rel: SimpleFn = slot(lobby, 2);
+                let _ = rel(lobby);
+            }
+        }
+
         println!("FAILS={}", FAILS.load(Ordering::SeqCst));
         std::process::exit(if FAILS.load(Ordering::SeqCst) == 0 { 0 } else { 1 });
     }
