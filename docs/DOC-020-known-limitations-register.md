@@ -20,7 +20,13 @@ behavior; “Pending” = needs the stated evidence/environment.
    (65,490 bytes data = 65,507 datagram − 17 header) cannot traverse
    the wire. With a transport socket active, Send/SendEx now return
    DPERR_SENDTOOBIG (EV-046, fixed) instead of silently dropping;
-   loopback-only sends (no socket) still deliver locally at any size.
+   loopback-only sends (no socket) still deliver locally up to the
+   16 MiB API copy limit.
+   Player/group data updates are also rejected with
+   DPERR_SENDTOOBIG when their packet payload exceeds the UDP cap;
+   CreateGroup/CreateGroupInGroup include their encoded name and
+   framing overhead in that limit. These limits apply only while a
+   transport socket is active.
    Fragmentation not implemented (DPX1 v2). Note DPCAPS
    dwMaxBufferSize remains the oracle-measured 0xffffffff (EV-016) —
    apps must not size sends from caps alone on DPX1.
@@ -69,12 +75,15 @@ behavior; “Pending” = needs the stated evidence/environment.
     attacker who can spoof a joined peer's IP:port can impersonate
     it for MSG/NAME_UPDATE/LEAVE. This matches oracle-era DP UDP
     trust model; a token design is scoped as DPX1 v2 work (F1).
-11. No rate limiting on JOIN/DISCOVER beyond dwMaxPlayers cap;
-    DISCOVER requires wildcard-or-exact application GUID match
-    (EV-033) to receive ANNOUNCE. Session passwords ARE enforced on
-    JOIN (EV-041, fixed) — but the password travels in plaintext
-    DPX1 framing and provides no protection against the spoofing
-    in item 10; do not treat it as a cryptographic control.
+11. No rate limiting on JOIN or global rate limit on DISCOVER.
+    Host ANNOUNCE responses are limited per source to one per 500 ms,
+    with a bounded 256-source cache; a full cache can temporarily
+    defer responses to new sources. DISCOVER requires
+    wildcard-or-exact application GUID match (EV-033) to receive
+    ANNOUNCE. Session passwords ARE enforced on JOIN (EV-041, fixed)
+    — but the password travels in plaintext DPX1 framing and provides
+    no protection against the spoofing in item 10; do not treat it
+    as a cryptographic control.
 
 ## Verification limitations (evidence gaps, not code defects)
 

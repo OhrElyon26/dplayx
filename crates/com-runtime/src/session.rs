@@ -998,20 +998,25 @@ unsafe fn set_player_data_impl(
         return HResult::E_INVALIDARG.0;
     };
     let wire = bytes.clone();
-    let ok = with_session(|s| match s.players.get_mut(&id) {
+    let transport_active = super::transport::transport_active();
+    let result = with_session(|s| match s.players.get_mut(&id) {
+        Some(_) if transport_active && bytes.len() > super::transport::MAX_ENTITY_DATA => {
+            Err(hresults::DPERR_SENDTOOBIG.0)
+        }
         Some(p) => {
             p.data = bytes;
-            true
+            Ok(())
         }
-        None => false,
+        None => Err(hresults::DPERR_INVALIDPLAYER.0),
     });
-    if ok {
-        // B-05: replicate local player-data changes (host applies
-        // + relays; joined endpoints send to the host).
-        super::transport::replicate(super::transport::encode_player_data(id, &wire));
-        HResult::S_OK.0
-    } else {
-        hresults::DPERR_INVALIDPLAYER.0
+    match result {
+        Ok(()) => {
+            // B-05: replicate local player-data changes (host applies
+            // + relays; joined endpoints send to the host).
+            super::transport::replicate(super::transport::encode_player_data(id, &wire));
+            HResult::S_OK.0
+        }
+        Err(hr) => hr,
     }
 }
 
@@ -1165,6 +1170,12 @@ unsafe fn create_group_entry_impl(
         return HResult::E_INVALIDARG.0;
     };
     let gname = unsafe { name_from_dpname(name) };
+    let wire_name = ansi_encode(&gname);
+    if super::transport::transport_active()
+        && !super::transport::group_add_fits_packet(wire_name.len(), bytes.len())
+    {
+        return hresults::DPERR_SENDTOOBIG.0;
+    }
     let id = create_group_impl(0, gname, bytes, default_group_owner(), _flags);
     if id == 0 {
         return hresults::DPERR_CANTCREATEGROUP.0;
@@ -1214,6 +1225,12 @@ unsafe fn create_group_in_group_impl(
         return HResult::E_INVALIDARG.0;
     };
     let gname = unsafe { name_from_dpname(name) };
+    let wire_name = ansi_encode(&gname);
+    if super::transport::transport_active()
+        && !super::transport::group_add_fits_packet(wire_name.len(), bytes.len())
+    {
+        return hresults::DPERR_SENDTOOBIG.0;
+    }
     let id = create_group_impl(parent, gname, bytes, default_group_owner(), _flags);
     if id == 0 {
         return hresults::DPERR_CANTCREATEGROUP.0;
@@ -1504,18 +1521,23 @@ unsafe fn set_group_data_impl(
         return HResult::E_INVALIDARG.0;
     };
     let wire = bytes.clone();
-    let ok = with_session(|s| match s.groups.get_mut(&id) {
+    let transport_active = super::transport::transport_active();
+    let result = with_session(|s| match s.groups.get_mut(&id) {
+        Some(_) if transport_active && bytes.len() > super::transport::MAX_ENTITY_DATA => {
+            Err(hresults::DPERR_SENDTOOBIG.0)
+        }
         Some(g) => {
             g.data = bytes;
-            true
+            Ok(())
         }
-        None => false,
+        None => Err(hresults::DPERR_INVALIDGROUP.0),
     });
-    if ok {
-        super::transport::replicate(super::transport::encode_group_data(id, &wire));
-        HResult::S_OK.0
-    } else {
-        hresults::DPERR_INVALIDGROUP.0
+    match result {
+        Ok(()) => {
+            super::transport::replicate(super::transport::encode_group_data(id, &wire));
+            HResult::S_OK.0
+        }
+        Err(hr) => hr,
     }
 }
 
@@ -1857,7 +1879,8 @@ unsafe fn receive_impl(
     // the recipient player (broadcast/group messages for that
     // player also match). DPRECEIVE_PEEK (0x08): no pop.
     // (Reference bug 2.7: flags were ignored; B-02: TOPLAYER too.)
-    let desired_from = if flags & DPRECEIVE_FROMPLAYER != 0 {
+    let filter_from = flags & DPRECEIVE_FROMPLAYER != 0;
+    let desired_from = if filter_from {
         unsafe { read_u32(out_from) }.unwrap_or(0)
     } else {
         0
@@ -1878,7 +1901,7 @@ unsafe fn receive_impl(
     }
     let step = with_session(|s| {
         let Some(pos) = s.queue.iter().position(|m| {
-            (desired_from == 0 || m.from == desired_from)
+            (!filter_from || m.from == desired_from)
                 && (flags & DPRECEIVE_TOPLAYER == 0
                     || desired_to == 0
                     || m.to == desired_to
@@ -5227,6 +5250,134 @@ mod tests {
         };
         assert_eq!(hr, HResult::S_OK.0);
         assert_eq!(with_session(|s| s.session_name.clone()), "MySession");
+        crate::transport::stop();
+        with_session(|s| s.reset(SessionState::Idle));
+    }
+
+    #[test]
+    fn receive_fromplayer_zero_selects_system_messages() {
+        let _g = session_test_guard();
+        crate::transport::stop();
+        with_session(|s| s.reset(SessionState::Hosting));
+        insert_player_with_id(1, "Host".to_string());
+        with_session(|s| {
+            s.players.get_mut(&1).unwrap().local = true;
+            s.queue.clear();
+            s.queued_bytes = 0;
+        });
+
+        enqueue_inbound(2, 1, 0, vec![0xAA]);
+        queue_sysmsg(vec![0xBB]);
+
+        let mut from = DPID_SYSMSG;
+        let mut to = 0;
+        let mut data = [0u8; 1];
+        let mut size = data.len() as u32;
+        let hr = unsafe {
+            receive(
+                std::ptr::null_mut(),
+                &mut from,
+                &mut to,
+                DPRECEIVE_FROMPLAYER,
+                data.as_mut_ptr() as *mut c_void,
+                &mut size,
+            )
+        };
+
+        assert_eq!(hr, HResult::S_OK.0);
+        assert_eq!(from, DPID_SYSMSG);
+        assert_eq!(data, [0xBB]);
+        crate::transport::stop();
+        with_session(|s| s.reset(SessionState::Idle));
+    }
+
+    #[test]
+    fn oversized_entity_data_is_rejected_without_state_change() {
+        let _g = session_test_guard();
+        crate::transport::stop();
+        with_session(|s| {
+            s.reset(SessionState::Hosting);
+            s.players.insert(
+                1,
+                PlayerInfo {
+                    name: "Host".to_string(),
+                    data: vec![1],
+                    flags: 0,
+                    account: Vec::new(),
+                    local: true,
+                    event: 0,
+                },
+            );
+            s.groups.insert(
+                2,
+                GroupInfo {
+                    name: "Group".to_string(),
+                    data: vec![2],
+                    parent: 0,
+                    members: std::collections::BTreeSet::new(),
+                    owner: 1,
+                    flags: 0,
+                    connection: Vec::new(),
+                },
+            );
+        });
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        crate::transport::test_set_socket(sock);
+
+        let oversized = vec![0xCC; crate::transport::MAX_ENTITY_DATA + 1];
+        let player_hr = unsafe {
+            set_player_data(
+                std::ptr::null_mut(),
+                1,
+                oversized.as_ptr() as *mut c_void,
+                oversized.len() as u32,
+                0,
+            )
+        };
+        let group_hr = unsafe {
+            set_group_data(
+                std::ptr::null_mut(),
+                2,
+                oversized.as_ptr() as *mut c_void,
+                oversized.len() as u32,
+                0,
+            )
+        };
+        assert_eq!(player_hr, hresults::DPERR_SENDTOOBIG.0);
+        assert_eq!(group_hr, hresults::DPERR_SENDTOOBIG.0);
+        assert_eq!(with_session(|s| s.players[&1].data.clone()), vec![1]);
+        assert_eq!(with_session(|s| s.groups[&2].data.clone()), vec![2]);
+
+        let oversized_group = vec![0xDD; crate::transport::MAX_PACKET - 24];
+        let mut group_id = 99;
+        let create_hr = unsafe {
+            create_group(
+                std::ptr::null_mut(),
+                &mut group_id,
+                std::ptr::null_mut(),
+                oversized_group.as_ptr() as *mut c_void,
+                oversized_group.len() as u32,
+                0,
+            )
+        };
+        assert_eq!(create_hr, hresults::DPERR_SENDTOOBIG.0);
+        assert_eq!(group_id, 99);
+        assert_eq!(with_session(|s| s.groups.len()), 1);
+        let nested_create_hr = unsafe {
+            create_group_in_group(
+                std::ptr::null_mut(),
+                2,
+                &mut group_id,
+                std::ptr::null_mut(),
+                oversized_group.as_ptr() as *mut c_void,
+                oversized_group.len() as u32,
+                0,
+            )
+        };
+        assert_eq!(nested_create_hr, hresults::DPERR_SENDTOOBIG.0);
+        assert_eq!(group_id, 99);
+        assert_eq!(with_session(|s| s.groups.len()), 1);
+
         crate::transport::stop();
         with_session(|s| s.reset(SessionState::Idle));
     }

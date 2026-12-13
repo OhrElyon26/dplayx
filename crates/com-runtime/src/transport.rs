@@ -25,9 +25,12 @@ use std::time::{Duration, Instant};
 use dplay_types::Guid;
 
 pub const UDP_PORT: u16 = 47747;
+pub(crate) const MAX_PACKET: usize = 65507;
 /// Largest payload that fits one DPX1 MSG datagram (EV-046):
 /// MAX_PACKET minus header(5) + from/to/flags(12).
-pub(crate) const MAX_REMOTE_DATA: usize = 65507 - 17;
+pub(crate) const MAX_REMOTE_DATA: usize = MAX_PACKET - 17;
+/// Largest payload for player/group data packets (header + entity ID).
+pub(crate) const MAX_ENTITY_DATA: usize = MAX_PACKET - 9;
 const MAGIC: &[u8; 4] = b"DPX1";
 const T_DISCOVER: u8 = 1;
 const T_ANNOUNCE: u8 = 2;
@@ -46,7 +49,8 @@ const T_GROUP_NAME: u8 = 14;
 const T_GROUP_MEMBER: u8 = 15;
 const T_GROUP_PARENT: u8 = 16;
 const T_GROUP_OWNER: u8 = 17;
-const MAX_PACKET: usize = 65507;
+const ANNOUNCE_RATE_WINDOW: Duration = Duration::from_millis(500);
+const MAX_ANNOUNCE_RATE_ENTRIES: usize = 256;
 
 /// JOIN_REJECT reasons (B-16).
 pub const REJECT_WRONG_PASSWORD: u8 = 1;
@@ -579,6 +583,38 @@ fn discover_matches(app: &[u8; 16], session_app: &Guid) -> bool {
     *app == [0u8; 16] || *app == win32_abi::guid_bytes(session_app)
 }
 
+pub(crate) fn group_add_fits_packet(name_len: usize, data_len: usize) -> bool {
+    name_len <= u16::MAX as usize
+        && data_len <= u16::MAX as usize
+        && name_len
+            .checked_add(data_len)
+            .and_then(|size| size.checked_add(25))
+            .is_some_and(|size| size <= MAX_PACKET)
+}
+
+fn should_announce(
+    last_announce: &mut HashMap<SocketAddr, Instant>,
+    addr: SocketAddr,
+    now: Instant,
+) -> bool {
+    if last_announce
+        .get(&addr)
+        .is_some_and(|last| now.saturating_duration_since(*last) < ANNOUNCE_RATE_WINDOW)
+    {
+        return false;
+    }
+
+    if last_announce.len() >= MAX_ANNOUNCE_RATE_ENTRIES {
+        last_announce.retain(|_, last| now.saturating_duration_since(*last) < ANNOUNCE_RATE_WINDOW);
+        if last_announce.len() >= MAX_ANNOUNCE_RATE_ENTRIES {
+            return false;
+        }
+    }
+
+    last_announce.insert(addr, now);
+    true
+}
+
 /// An ANNOUNCE blob is handed to the EnumSessions callback as a
 /// DPSESSIONDESC2 (80 bytes) plus a NUL-terminated session_name at
 /// offset 80. A shorter blob, or a name with no NUL inside the blob,
@@ -692,14 +728,11 @@ fn host_loop(sock: UdpSocket, my_gen: u64) {
                 if discover_matches(&app, &super::session::application_guid()) =>
             {
                 let now = Instant::now();
-                let limited = last_announce
-                    .get(&addr)
-                    .is_some_and(|t| now.duration_since(*t) < Duration::from_millis(500));
-                if !limited {
-                    last_announce.insert(addr, now);
-                    if let Some(blob) = super::session::current_desc_blob() {
-                        let _ = sock.send_to(&encode_announce(&blob), addr);
-                    }
+                if !should_announce(&mut last_announce, addr, now) {
+                    continue;
+                }
+                if let Some(blob) = super::session::current_desc_blob() {
+                    let _ = sock.send_to(&encode_announce(&blob), addr);
                 }
             }
             Packet::Join { name, password } => {
@@ -1473,6 +1506,50 @@ mod tests {
         assert!(discover_matches(&mine, &app)); // exact match
         assert!(!discover_matches(&mine, &Guid::ZERO)); // different app
         assert!(discover_matches(&[0u8; 16], &Guid::ZERO)); // both wildcard
+    }
+
+    #[test]
+    fn entity_data_packet_limits_include_framing() {
+        assert_eq!(MAX_ENTITY_DATA + 9, MAX_PACKET);
+        assert!(group_add_fits_packet(0, MAX_PACKET - 25));
+        assert!(!group_add_fits_packet(0, MAX_PACKET - 24));
+        assert!(!group_add_fits_packet(1, MAX_PACKET - 25));
+        assert!(!group_add_fits_packet(0, u16::MAX as usize + 1));
+    }
+
+    #[test]
+    fn announce_rate_limit_state_is_bounded_and_expires() {
+        let now = Instant::now();
+        let mut last_announce = HashMap::new();
+        let addr = SocketAddr::from(([127, 0, 0, 1], 1000));
+
+        assert!(should_announce(&mut last_announce, addr, now));
+        assert!(!should_announce(
+            &mut last_announce,
+            addr,
+            now + Duration::from_millis(100)
+        ));
+
+        for port in 1001..(1000 + MAX_ANNOUNCE_RATE_ENTRIES as u16) {
+            let addr = SocketAddr::from(([127, 0, 0, 1], port));
+            assert!(should_announce(&mut last_announce, addr, now));
+        }
+        assert_eq!(last_announce.len(), MAX_ANNOUNCE_RATE_ENTRIES);
+
+        let new_addr = SocketAddr::from(([127, 0, 0, 1], 5000));
+        assert!(!should_announce(
+            &mut last_announce,
+            new_addr,
+            now + Duration::from_millis(100)
+        ));
+        assert_eq!(last_announce.len(), MAX_ANNOUNCE_RATE_ENTRIES);
+
+        assert!(should_announce(
+            &mut last_announce,
+            new_addr,
+            now + ANNOUNCE_RATE_WINDOW
+        ));
+        assert_eq!(last_announce.len(), 1);
     }
 
     #[test]
