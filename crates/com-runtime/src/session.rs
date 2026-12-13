@@ -1314,7 +1314,10 @@ unsafe fn add_player_to_group_impl(_this: *mut c_void, group: u32, player: u32) 
         if !s.players.contains_key(&player) {
             return hresults::DPERR_INVALIDPLAYER.0;
         }
-        s.groups.get_mut(&group).unwrap().members.insert(player);
+        let Some(g) = s.groups.get_mut(&group) else {
+            return hresults::DPERR_INVALIDGROUP.0;
+        };
+        g.members.insert(player);
         HResult::S_OK.0
     });
     if hr == HResult::S_OK.0 {
@@ -1341,7 +1344,10 @@ unsafe fn delete_player_from_group_impl(_this: *mut c_void, group: u32, player: 
         if !s.players.contains_key(&player) {
             return hresults::DPERR_INVALIDPLAYER.0;
         }
-        s.groups.get_mut(&group).unwrap().members.remove(&player);
+        let Some(g) = s.groups.get_mut(&group) else {
+            return hresults::DPERR_INVALIDGROUP.0;
+        };
+        g.members.remove(&player);
         HResult::S_OK.0
     });
     if hr == HResult::S_OK.0 {
@@ -1962,8 +1968,10 @@ unsafe fn receive_impl(
                 bytes: m.data.clone(),
             }
         } else {
-            let m = s.queue.remove(pos).expect("position found above");
-            s.queued_bytes -= m.data.len();
+            let Some(m) = s.queue.remove(pos) else {
+                return Step::Empty;
+            };
+            s.queued_bytes = s.queued_bytes.saturating_sub(m.data.len());
             Step::Ready {
                 from: m.from,
                 to: m.to,
@@ -2264,7 +2272,10 @@ unsafe fn add_group_to_group_impl(_this: *mut c_void, parent: u32, group: u32) -
             // Walk exhausted without reaching 0: parent chain cycles.
             return hresults::DPERR_INVALIDGROUP.0;
         }
-        s.groups.get_mut(&group).unwrap().parent = parent;
+        let Some(g) = s.groups.get_mut(&group) else {
+            return hresults::DPERR_INVALIDGROUP.0;
+        };
+        g.parent = parent;
         HResult::S_OK.0
     });
     if hr == HResult::S_OK.0 {
@@ -2290,7 +2301,9 @@ unsafe fn delete_group_from_group_impl(_this: *mut c_void, parent: u32, group: u
         if !s.groups.contains_key(&parent) || !s.groups.contains_key(&group) {
             return hresults::DPERR_INVALIDGROUP.0;
         }
-        let g = s.groups.get_mut(&group).unwrap();
+        let Some(g) = s.groups.get_mut(&group) else {
+            return hresults::DPERR_INVALIDGROUP.0;
+        };
         if g.parent != parent {
             return hresults::DPERR_INVALIDGROUP.0;
         }
@@ -4753,6 +4766,113 @@ mod tests {
         let mut buf = [7u8; 4];
         let (hr, _id) = send_impl_id(1, 1, 0, buf.as_mut_ptr() as *mut c_void, 4, 0);
         assert_eq!(hr, hresults::DPERR_QUEUEFULL.0);
+        with_session(|s| s.reset(SessionState::Idle));
+    }
+
+    #[test]
+    fn bh2_group_membership_and_parent_ops() {
+        // Bug-hunt report item 1 (production unwrap/expect audit):
+        // group membership/parent ops and Receive must keep their
+        // documented HRESULTs and queue accounting after the
+        // invariant-check unwraps are replaced with pattern matching.
+        // Valid ids -> S_OK; unknown group -> DPERR_INVALIDGROUP;
+        // unknown player -> DPERR_INVALIDPLAYER; wrong-parent
+        // delete -> DPERR_INVALIDGROUP with parent unchanged.
+        let _g = session_test_guard();
+        crate::transport::stop();
+        with_session(|s| {
+            s.reset(SessionState::Hosting);
+            s.players.insert(
+                1,
+                PlayerInfo {
+                    name: "Host".to_string(),
+                    data: Vec::new(),
+                    flags: 0,
+                    account: Vec::new(),
+                    local: true,
+                    event: 0,
+                },
+            );
+            s.players.insert(
+                2,
+                PlayerInfo {
+                    name: "Guest".to_string(),
+                    data: Vec::new(),
+                    flags: 0,
+                    account: Vec::new(),
+                    local: false,
+                    event: 0,
+                },
+            );
+            for gid in [10u32, 11, 12] {
+                s.groups.insert(
+                    gid,
+                    GroupInfo {
+                        name: format!("G{gid}"),
+                        data: Vec::new(),
+                        parent: 0,
+                        members: std::collections::BTreeSet::new(),
+                        owner: 1,
+                        flags: 0,
+                        connection: Vec::new(),
+                    },
+                );
+            }
+            s.queue.clear();
+            s.queued_bytes = 0;
+        });
+        let hr = unsafe { add_player_to_group_impl(std::ptr::null_mut(), 10, 2) };
+        assert_eq!(hr, HResult::S_OK.0);
+        assert!(with_session(|s| s.groups[&10].members.contains(&2)));
+        let hr = unsafe { add_player_to_group_impl(std::ptr::null_mut(), 99, 2) };
+        assert_eq!(hr, hresults::DPERR_INVALIDGROUP.0);
+        let hr = unsafe { add_player_to_group_impl(std::ptr::null_mut(), 10, 99) };
+        assert_eq!(hr, hresults::DPERR_INVALIDPLAYER.0);
+        let hr = unsafe { delete_player_from_group_impl(std::ptr::null_mut(), 10, 2) };
+        assert_eq!(hr, HResult::S_OK.0);
+        assert!(!with_session(|s| s.groups[&10].members.contains(&2)));
+        let hr = unsafe { delete_player_from_group_impl(std::ptr::null_mut(), 99, 2) };
+        assert_eq!(hr, hresults::DPERR_INVALIDGROUP.0);
+        let hr = unsafe { delete_player_from_group_impl(std::ptr::null_mut(), 10, 99) };
+        assert_eq!(hr, hresults::DPERR_INVALIDPLAYER.0);
+
+        let hr = unsafe { add_group_to_group_impl(std::ptr::null_mut(), 10, 11) };
+        assert_eq!(hr, HResult::S_OK.0);
+        assert_eq!(with_session(|s| s.groups[&11].parent), 10);
+        // Wrong (but existing) parent: error, parent unchanged.
+        let hr = unsafe { delete_group_from_group_impl(std::ptr::null_mut(), 12, 11) };
+        assert_eq!(hr, hresults::DPERR_INVALIDGROUP.0);
+        assert_eq!(with_session(|s| s.groups[&11].parent), 10);
+        let hr = unsafe { delete_group_from_group_impl(std::ptr::null_mut(), 99, 11) };
+        assert_eq!(hr, hresults::DPERR_INVALIDGROUP.0);
+        let hr = unsafe { delete_group_from_group_impl(std::ptr::null_mut(), 10, 11) };
+        assert_eq!(hr, HResult::S_OK.0);
+        assert_eq!(with_session(|s| s.groups[&11].parent), 0);
+
+        // Receive pops the message and decrements queued_bytes to 0
+        // (the queue.remove(pos).expect site).
+        enqueue_inbound(2, 1, 0, b"hello".to_vec());
+        assert_eq!(with_session(|s| s.queued_bytes), 5);
+        let mut from: u32 = 0;
+        let mut to: u32 = 0;
+        let mut data = [0u8; 8];
+        let mut size = data.len() as u32;
+        let hr = unsafe {
+            receive_impl(
+                std::ptr::null_mut(),
+                &mut from,
+                &mut to,
+                0,
+                data.as_mut_ptr() as *mut c_void,
+                &mut size,
+            )
+        };
+        assert_eq!(hr, HResult::S_OK.0);
+        assert_eq!(&data[..5], b"hello");
+        let (qlen, qbytes) = with_session(|s| (s.queue.len(), s.queued_bytes));
+        assert_eq!((qlen, qbytes), (0, 0));
+
+        crate::transport::stop();
         with_session(|s| s.reset(SessionState::Idle));
     }
 

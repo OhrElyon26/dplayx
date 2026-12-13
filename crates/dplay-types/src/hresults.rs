@@ -29,7 +29,8 @@ pub const DPERR_NOSESSIONS: HResult = HResult(0x887700dc); // dphresult
 pub const DPERR_PENDING: HResult = HResult(0x8000000a); // com_alias
 pub const DPERR_SENDTOOBIG: HResult = HResult(0x887700e6); // dphresult
 /// INFERRED (dplay.h DPERR_QUEUEFULL; not in the EV-002 measured
-/// catalogue — oracle queue-full return still to be probed).
+/// catalogue — oracle queue-full return still to be probed;
+/// DOC-020 item 20).
 pub const DPERR_QUEUEFULL: HResult = HResult(0x88770162);
 pub const DPERR_TIMEOUT: HResult = HResult(0x887700f0); // dphresult
 pub const DPERR_UNAVAILABLE: HResult = HResult(0x887700fa); // dphresult

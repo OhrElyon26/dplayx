@@ -1102,12 +1102,18 @@ pub fn join_host(instance: &Guid) -> JoinOutcome {
             }
         }
         g.host_addr = Some(host);
-        let clone = g.socket.as_ref().unwrap().try_clone().ok();
+        let clone = g.socket.as_ref().and_then(|s| s.try_clone().ok());
         (host, clone, g.join_password.clone())
     };
     let Some(sock) = sock_clone else {
         return JoinOutcome::Lost;
     };
+    // The JOIN name field is a placeholder: the real player name
+    // does not exist yet — the local player is created by
+    // CreatePlayer only after Open returns, and that call's
+    // announce_name (NAME_UPDATE) corrects the name on the host.
+    // Observers therefore briefly see "Guest" for a fresh joiner
+    // (bug-hunt report item 3; documented in DOC-020 item 21).
     if sock
         .send_to(&encode_join_pw(b"Guest", &join_pw), host_addr)
         .is_err()

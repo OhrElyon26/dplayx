@@ -22,7 +22,11 @@ format wholesale behind the same transport interface.
   player's peer. The client keeps host player 1 mapped to the host
   address. (Client flow: discover → join → CreatePlayer; the client's
   locally allocated ID matches the host-assigned ID when the joiner is
-  the next free ID, which holds for the standard flow.)
+  the next free ID, which holds for the standard flow.) The JOIN
+  packet's name field carries the placeholder "Guest": the real
+  player name cannot exist before CreatePlayer (called after Open
+  returns), which announces it via NAME_UPDATE; hosts/peers
+  briefly see "Guest" for a fresh joiner (DOC-020 item 21).
 - MSG packets are routed by player ID (0 = all peers). Inbound MSG
   packets enter the same FIFO queue as local loopback Sends
   (`Receive`/`GetMessageCount` poll the socket first on clients; the

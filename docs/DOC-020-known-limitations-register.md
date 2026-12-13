@@ -134,6 +134,22 @@ behavior; “Pending” = needs the stated evidence/environment.
     (chat/queue/cancel/secure-open) have oracle evidence only from
     catalogue/field reports if a given run stops early (EV-054).
 
+20. QUEUEFULL is inferred, not oracle-measured:
+    DPERR_QUEUEFULL 0x88770162 comes from dplay.h
+    (crates/dplay-types/src/hresults.rs), and the queue caps it
+    guards (65535 messages / 64 MiB, EV-055) are ours.
+    Microsoft's queue-full return value and limits are still to
+    be probed on a legacy Windows oracle (phase23 follow-up);
+    COMPATIBILITY-DECISION candidate for the G-review.
+21. JOIN registers a joiner under the placeholder name
+    "Guest": at Open(DPOPEN_JOIN) time the local player does
+    not exist yet (CreatePlayer, which carries the real name,
+    runs after Open returns), so join_host cannot send the real
+    name in the JOIN packet. CreatePlayer's NAME_UPDATE
+    corrects it on the host; observers briefly see "Guest"
+    for a fresh joiner. Accepted (API ordering; bug-hunt
+    report item 3).
+
 ## Explicitly not limitations (verified behavior retained)
 
 - Main-object Release returning 1 is the documented MO-02 archive
