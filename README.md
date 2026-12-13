@@ -29,7 +29,7 @@ Approved blueprint: [`docs/DPLAYX-SDLC-001-blueprint-v1.0.md`](docs/DPLAYX-SDLC-
 | 🎛️ IDirectPlay4A — all 53 slots | ✅ Implemented, **0 stubs** |
 | 🛋️ Lobby object | ✅ QI family + `EnumAddress` |
 | 🌐 UDP transport "DPX1" | ✅ Two-process ping/pong; session-password JOIN gate |
-| 🧪 Real-Windows smoke suite | ✅ **FAILS=0** (69 checks PASS, CI run 49004917510) |
+| 🧪 Real-Windows smoke suite | ✅ **FAILS=0** (72 checks PASS, CI run 49118129282) |
 | 🪟 Real-Windows verification | ✅ CI fully green (tests/build/smoke/nettest/registration/perf, EV-056) + oracle differential & perf baselines executed on a self-hosted Windows PC vs Microsoft's DLL (EV-052..054); clean-machine activation still pending |
 | 🎮 Real game (Stronghold Crusader Extreme HD) | ⚠️ Main menu reached on genuine Windows (EV-062); Multiplayer-menu entry needs an interactive/HID session — synthetic DirectInput is unreliable in CI (EV-063) |
 | 🎱 DirectPlay 8 | ⏳ Out of scope — declared Unsupported (DEC-007), inventoried only |
@@ -93,13 +93,13 @@ All executed on **2026-12-12–13** (Linux Codespace → cargo-xwin → Wine 9.0
 | `cargo test --workspace` | ✅ exit 0 (87 tests) |
 | `cargo clippy --workspace --all-targets` | ✅ exit 0 (8 style warnings, all in com-runtime) |
 | `cargo fmt --all --check` | ✅ clean |
-| Real-Windows smoke (windows-latest CI, run 49004917510) | ✅ **FAILS=0** (69 checks PASS) |
+| Real-Windows smoke (windows-latest CI, run 49118129282) | ✅ **FAILS=0** (72 checks PASS) |
 | Two-process networking (discover → join → ping/pong) | ✅ both processes exit 0 (Wine + real Windows CI) |
 | Perf harness (real Windows) | ✅ PERF_DONE ok=true — send/recv 0.61µs/op, enum_players 0.32µs/op (EV-056) |
-| Real-Windows CI (native tests, MSVC build, ordinals, static CRT, smoke, nettest, registration, perf) | ✅ fully green — latest windows-native run 49097618787, suite recorded in DOC-018 (EV-056) |
+| Real-Windows CI (native tests, MSVC build, ordinals, static CRT, smoke, nettest, registration, perf) | ✅ fully green — latest windows-native run 49118129282, suite recorded in DOC-018 (EV-056) |
 | Clean-copy build from tracked files only | ✅ exit 0 |
 
-🔏 Archived evidence-build SHA-256: `dplayx.dll` (cargo-xwin) `4cc5a1c1d9e91c877c0141c1902fed77605f26fe011a2fb84d4a5997ff46a1a2` · `dplayx-windows-native.dll` (CI MSVC, run 48985296305) `d53ba500a21ea11a6c156b7d5cfbc7a788995873d64d5e1f1d35337a35943845` — current-code builds are the `windows-native-evidence` artifact of CI run 49097618787.
+🔏 Archived evidence-build SHA-256: `dplayx.dll` (cargo-xwin) `4cc5a1c1d9e91c877c0141c1902fed77605f26fe011a2fb84d4a5997ff46a1a2` · `dplayx-windows-native.dll` (CI MSVC, run 48985296305) `d53ba500a21ea11a6c156b7d5cfbc7a788995873d64d5e1f1d35337a35943845` — current-code builds are the `windows-native-evidence` artifact of CI run 49118129282.
 
 🧊 **Dev build:** version `0.0.1-dev` in all crates (DEC-008). No GitHub release is currently published — the earlier `v0.0.1-dev` release and tag were removed on 2026-12-13 (not ready yet). Per DEC-008, the next milestone is gated on a legacy-Windows oracle environment and a real-game test — see decision log.
 
@@ -143,6 +143,7 @@ This is a **development build** (version **0.0.1-dev**; terminal-complete per **
 
 | Doc | Contents |
 |---|---|
+| [`AI handover`](AI_HANDOVER.md) | Next-AI starting point: live state, denominators, build recipes, pitfalls |
 | [`DOC-001`](docs/DOC-001-project-charter.md) | Project charter & decisions |
 | [`DOC-002`](docs/DOC-002-software-requirements-specification.md) | Requirements (56 REQ entries) |
 | [`DOC-003`](docs/DOC-003-reverse-engineering-specification.md) | RE inventories & oracle evidence |
