@@ -31,6 +31,7 @@ Approved blueprint: [`docs/DPLAYX-SDLC-001-blueprint-v1.0.md`](docs/DPLAYX-SDLC-
 | 🌐 UDP transport "DPX1" | ✅ Two-process ping/pong; session-password JOIN gate |
 | 🧪 Real-Windows smoke suite | ✅ **FAILS=0** (69 checks PASS, CI run 49004917510) |
 | 🪟 Real-Windows verification | ✅ CI fully green (tests/build/smoke/nettest/registration/perf, EV-056) + oracle differential & perf baselines executed on a self-hosted Windows PC vs Microsoft's DLL (EV-052..054); clean-machine activation still pending |
+| 🎮 Real game (Stronghold Crusader Extreme HD) | ⚠️ Main menu reached on genuine Windows (EV-062); Multiplayer-menu entry needs an interactive/HID session — synthetic DirectInput is unreliable in CI (EV-063) |
 | 🎱 DirectPlay 8 | ⏳ Out of scope — declared Unsupported (DEC-007), inventoried only |
 
 ---
@@ -85,24 +86,24 @@ Prebuilt DLLs (hash-verified, see below): [`evidence/binaries/dplayx.dll`](evide
 
 ## 🧪 Verification
 
-All executed on **2026-12-12** (Linux Codespace → cargo-xwin → Wine 9.0, plus real-Windows GitHub Actions `windows-latest`):
+All executed on **2026-12-12–13** (Linux Codespace → cargo-xwin → Wine 9.0, plus real-Windows GitHub Actions `windows-latest`):
 
 | Check | Result |
 |---|---|
-| `cargo test --workspace` | ✅ exit 0 (77 tests: com-runtime 51, dplayx 5, others) |
-| `cargo clippy --workspace --all-targets` | ✅ exit 0 (7 style warnings) |
+| `cargo test --workspace` | ✅ exit 0 (87 tests) |
+| `cargo clippy --workspace --all-targets` | ✅ exit 0 (8 style warnings, all in com-runtime) |
 | `cargo fmt --all --check` | ✅ clean |
 | Real-Windows smoke (windows-latest CI, run 49004917510) | ✅ **FAILS=0** (69 checks PASS) |
 | Two-process networking (discover → join → ping/pong) | ✅ both processes exit 0 (Wine + real Windows CI) |
 | Perf harness (real Windows) | ✅ PERF_DONE ok=true — send/recv 0.61µs/op, enum_players 0.32µs/op (EV-056) |
-| Real-Windows CI (native tests, MSVC build, ordinals, static CRT, smoke, nettest, registration, perf) | ✅ fully green — latest run 49004917510, recorded in DOC-018 (EV-056) |
+| Real-Windows CI (native tests, MSVC build, ordinals, static CRT, smoke, nettest, registration, perf) | ✅ fully green — latest windows-native run 49097618787, suite recorded in DOC-018 (EV-056) |
 | Clean-copy build from tracked files only | ✅ exit 0 |
 
-🔏 Archived evidence-build SHA-256: `dplayx.dll` (cargo-xwin) `4cc5a1c1d9e91c877c0141c1902fed77605f26fe011a2fb84d4a5997ff46a1a2` · `dplayx-windows-native.dll` (CI MSVC, run 48985296305) `d53ba500a21ea11a6c156b7d5cfbc7a788995873d64d5e1f1d35337a35943845` — current-code builds are the `windows-native-evidence` artifact of CI run 49004917510.
+🔏 Archived evidence-build SHA-256: `dplayx.dll` (cargo-xwin) `4cc5a1c1d9e91c877c0141c1902fed77605f26fe011a2fb84d4a5997ff46a1a2` · `dplayx-windows-native.dll` (CI MSVC, run 48985296305) `d53ba500a21ea11a6c156b7d5cfbc7a788995873d64d5e1f1d35337a35943845` — current-code builds are the `windows-native-evidence` artifact of CI run 49097618787.
 
-🧊 **Dev freeze:** version `0.0.1-dev` tagged 2026-12-13 (DEC-008); the GitHub release for `v0.0.1-dev` carries the CI-built `dplayx.dll`. Next milestone is gated on a legacy-Windows oracle environment and a real-game test — see decision log.
+🧊 **Dev build:** version `0.0.1-dev` in all crates (DEC-008). No GitHub release is currently published — the earlier `v0.0.1-dev` release and tag were removed on 2026-12-13 (not ready yet). Per DEC-008, the next milestone is gated on a legacy-Windows oracle environment and a real-game test — see decision log.
 
-Full evidence trail: **EV-001 … EV-056** in [`docs/DOC-018-evidence-register.md`](docs/DOC-018-evidence-register.md) · test logs & harnesses in [`evidence/tests/`](evidence/tests/)
+Full evidence trail: **EV-001 … EV-063** in [`docs/DOC-018-evidence-register.md`](docs/DOC-018-evidence-register.md) · test logs & harnesses in [`evidence/tests/`](evidence/tests/)
 
 ---
 
@@ -116,7 +117,7 @@ Full evidence trail: **EV-001 … EV-056** in [`docs/DOC-018-evidence-register.m
    🦀 com-runtime/      COM objects, session engine, lobby, transport
    🦀 (15 more crates)  engine/provider/protocol scaffolding per §9
 📁 evidence/            catalogues, header provenance, Wine logs+harnesses, binaries/
-📁 docs/                DOC-001…020 package, decision log (DEC-001…007), RTM
+📁 docs/                DOC-001…020 package, decision log (DEC-001…008), RTM
 📁 scripts/build/       ordinal patcher + build helpers
 📁 tests/               abi · com · api · protocol · providers · … (per blueprint §9)
 ```
@@ -150,10 +151,10 @@ This is a **development build** (version **0.0.1-dev**; terminal-complete per **
 | [`DOC-006`](docs/DOC-006-com-abi-interface-control-document.md) | COM/ABI interface control |
 | [`DOC-012`](docs/DOC-012-requirements-traceability-matrix.md) | Traceability matrix (RTM) |
 | [`DOC-016`](docs/DOC-016-risk-register.md) | Risk register (R-001…R-018) |
-| [`DOC-018`](docs/DOC-018-evidence-register.md) | Evidence register (EV-001…EV-056) |
+| [`DOC-018`](docs/DOC-018-evidence-register.md) | Evidence register (EV-001…EV-063) |
 | [`DOC-019`](docs/DOC-019-compatibility-matrix.md) | Compatibility matrix (environments, surfaces, §18.2 status) |
 | [`DOC-020`](docs/DOC-020-known-limitations-register.md) | Known limitations register |
-| [`decision-log`](docs/decision-log.md) | DEC-001…DEC-007 |
+| [`decision-log`](docs/decision-log.md) | DEC-001…DEC-008 |
 
 🧹 Historical zip archives were **reference evidence only** (DEC-002) — their C++ code was never copied into this Rust implementation. The extracted knowledge lives on as the catalogues under `evidence/`; the archives themselves are not in this repo (git history was collapsed to a single commit on 2026-12-12).
 

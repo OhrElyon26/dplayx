@@ -541,11 +541,7 @@ unsafe fn enum_players_impl(
         // (type DPPLAYERTYPE_GROUP); previously groups were silently
         // omitted from EnumPlayers regardless of the flag.
         if flags & DPENUMPLAYERS_GROUP != 0 {
-            rows.extend(
-                s.groups
-                    .iter()
-                    .map(|(id, g)| group_snapshot_row(s, *id, g)),
-            );
+            rows.extend(s.groups.iter().map(|(id, g)| group_snapshot_row(s, *id, g)));
         }
         rows
     });
@@ -4982,8 +4978,14 @@ mod tests {
             seen_rows().lock().unwrap().clone()
         };
         assert_eq!(run_groups(0).len(), 2);
-        assert_eq!(run_groups(DPENUMPLAYERS_LOCAL), vec![(7, DPPLAYERTYPE_GROUP)]);
-        assert_eq!(run_groups(DPENUMPLAYERS_REMOTE), vec![(8, DPPLAYERTYPE_GROUP)]);
+        assert_eq!(
+            run_groups(DPENUMPLAYERS_LOCAL),
+            vec![(7, DPPLAYERTYPE_GROUP)]
+        );
+        assert_eq!(
+            run_groups(DPENUMPLAYERS_REMOTE),
+            vec![(8, DPPLAYERTYPE_GROUP)]
+        );
         with_session(|s| s.reset(SessionState::Idle));
     }
 

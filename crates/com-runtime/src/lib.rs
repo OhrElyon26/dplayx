@@ -19,7 +19,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{OnceLock, RwLock};
 
-use dplay_types::{guids, hresults, DpCaps, Guid, HResult};
+use dplay_types::{DpCaps, Guid, HResult, guids, hresults};
 use win32_abi::{append_chunk, catch_ffi, read_u32, write_u32};
 
 use vtable4a::DpVtbl4A;

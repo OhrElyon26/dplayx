@@ -8,10 +8,10 @@
 //! from Path A) — see EV-007.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
 
-use dplay_types::{guids, hresults, Guid, HResult};
+use dplay_types::{Guid, HResult, guids, hresults};
 use win32_abi::catch_ffi;
 
 pub type LobbyQiFn = unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> u32;

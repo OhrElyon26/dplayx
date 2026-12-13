@@ -926,7 +926,11 @@ unsafe extern "system" fn enum_sessions_cb_w(
     };
     let units: Vec<u16> = name.encode_utf16().collect();
     let punits: Vec<u16> = pass.encode_utf16().collect();
-    let pass_bytes = if pass_ptr != 0 { (punits.len() + 1) * 2 } else { 0 };
+    let pass_bytes = if pass_ptr != 0 {
+        (punits.len() + 1) * 2
+    } else {
+        0
+    };
     let total = fixed + (units.len() + 1) * 2 + pass_bytes;
     let mut buf = vec![0u8; total];
     buf[..fixed].copy_from_slice(src);
@@ -1170,7 +1174,9 @@ mod tests {
         recorded()
             .lock()
             .unwrap()
-            .push((unsafe { read_wide(name_ptr) }, unsafe { read_wide(pass_ptr) }));
+            .push((unsafe { read_wide(name_ptr) }, unsafe {
+                read_wide(pass_ptr)
+            }));
         1
     }
 
@@ -1204,12 +1210,7 @@ mod tests {
         };
         let mut timeout: u32 = 0;
         let cont = unsafe {
-            enum_sessions_cb_w(
-                &desc,
-                &mut timeout,
-                0,
-                &ctx as *const CbCtx as *mut c_void,
-            )
+            enum_sessions_cb_w(&desc, &mut timeout, 0, &ctx as *const CbCtx as *mut c_void)
         };
         assert_eq!(cont, 1);
         let rec = recorded().lock().unwrap();
