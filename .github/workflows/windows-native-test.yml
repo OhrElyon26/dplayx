@@ -262,9 +262,7 @@ jobs:
             [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
             public static void Click(int x, int y) {
               SetCursorPos(x, y);
-              System.Threading.Thread.Sleep(120);
               mouse_event(0x0002, 0, 0, 0, 0);
-              System.Threading.Thread.Sleep(80);
               mouse_event(0x0004, 0, 0, 0, 0);
             }
             public static void Foreground(IntPtr h) {
@@ -303,13 +301,15 @@ jobs:
           [System.Windows.Forms.SendKeys]::SendWait("DevLord")
           Start-Sleep -Seconds 1
           [Mouse]::Click(960, 670)
-          Start-Sleep -Seconds 1
+          Start-Sleep -Seconds 3
           # Park cursor neutral: a lingering Enter/click here could
-          # activate a main-menu button (run 49092896122 landed in
-          # Custom Scenarios that way). Slow clicks register on the
-          # title screen without Enter (verified run 49084430651).
+          # activate a main-menu button (runs 49092896122/49093658299
+          # landed in Custom Scenarios that way: slow-press title
+          # click released onto the loaded main menu). Fast clicks
+          # (down+up instantly, same screen) verified in run
+          # 49084430651 which reached the main menu cleanly.
           [Mouse]::SetCursorPos(1600, 300)
-          Start-Sleep -Seconds 15
+          Start-Sleep -Seconds 12
           Shot "game-shot2.png"
           $p.Refresh()
           if ($p.HasExited) {
