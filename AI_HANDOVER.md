@@ -240,8 +240,13 @@ inventory only in evidence/interfaces/dp8-inventory.*).
 - Add files explicitly by path; check `git status` before committing
   (never sweep in unrelated untracked files silently — decide each).
 - This repo uses SHA-256 object format: GitHub Actions cannot use
-  actions/checkout (workflow clones directly instead). Local push is
-  normal git push.
+  actions/checkout (workflow clones directly instead).
+- PUSH HANG WARNING (verified 2026-12-13): in this Codespace a plain
+  `git push` hangs indefinitely (the default Codespaces credential
+  helper stalls; ls-remote still works, so it looks like a network
+  issue — it is not). If a push produces no output for >60s, kill it
+  and retry with the gh helper, which pushed instantly:
+  `GIT_TERMINAL_PROMPT=0 git -c credential.helper='!gh auth git-credential' push origin main`
 - "Make sure and push" means: after push, prove it —
   `git ls-remote origin main` equals local HEAD and
   `gh run list` shows the new-green run. A local commit is not done.
