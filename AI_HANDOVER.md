@@ -145,7 +145,10 @@ Archived binaries (sha256 — verify before trusting):
 
 For each item: gate/REQ, blocked on whom, first concrete step.
 
-P1. Doc cleanup (unblocked, do first; ~30 min).
+P1. Doc cleanup — DONE (commit 9c98e55, 2026-12-13; DOC-019/DOC-020
+    stale lines updated to EV-052..054/056/061/062, stub comments
+    corrected to DP_VTABLE/0-stub-call-sites + lobby EV-051).
+    Original item (~30 min, was unblocked):
     DOC-019 lines 31-32, 45, 53-55 still say oracle BLOCKED / no game
     tested / no perf baselines — superseded by EV-052..054/056/061/062.
     DOC-020 #14 (perf "blocked") and partly #12 likewise; stale stub
