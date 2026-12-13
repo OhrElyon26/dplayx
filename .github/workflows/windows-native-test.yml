@@ -272,6 +272,12 @@ jobs:
               System.Threading.Thread.Sleep(150);
               mouse_event(0x0004, 0, 0, 0, 0);
             }
+            public static void MoveRel(int dx, int dy, int steps) {
+              for (int i = 0; i < steps; i++) {
+                mouse_event(0x0001, dx, dy, 0, 0);
+                System.Threading.Thread.Sleep(16);
+              }
+            }
             public static void Foreground(IntPtr h) {
               ShowWindow(h, 9);
               SetForegroundWindow(h);
@@ -324,8 +330,10 @@ jobs:
           }
           echo "GAME_ALIVE_AFTER_START pid=$($p.Id)"
           if ($env:GAME_MODE -eq "multiplayer") {
-            echo "MODE=multiplayer: press-hold-release on Multiplayer (889,553)"
+            echo "MODE=multiplayer: relative-move to Multiplayer (500,550) + press-hold-release"
             Start-Sleep -Seconds 1
+            [Mouse]::MoveRel(-18, 4, 60)
+            Start-Sleep -Milliseconds 500
             [Mouse]::ClickSlow(500, 550)
             Start-Sleep -Seconds 10
             Shot "game-shot-mp1.png"
