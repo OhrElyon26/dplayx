@@ -265,6 +265,13 @@ jobs:
               mouse_event(0x0002, 0, 0, 0, 0);
               mouse_event(0x0004, 0, 0, 0, 0);
             }
+            public static void ClickSlow(int x, int y) {
+              SetCursorPos(x, y);
+              System.Threading.Thread.Sleep(300);
+              mouse_event(0x0002, 0, 0, 0, 0);
+              System.Threading.Thread.Sleep(150);
+              mouse_event(0x0004, 0, 0, 0, 0);
+            }
             public static void Foreground(IntPtr h) {
               ShowWindow(h, 9);
               SetForegroundWindow(h);
@@ -323,7 +330,7 @@ jobs:
             Start-Sleep -Seconds 1
             [Mouse]::SetCursorPos(889, 553)
             Start-Sleep -Milliseconds 700
-            [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
+            [Mouse]::ClickSlow(889, 553)
             Start-Sleep -Seconds 10
             Shot "game-shot-mp1.png"
             rustc --edition 2024 -O --target i686-pc-windows-msvc evidence/tests/nettest-main.rs -o nettest.exe
