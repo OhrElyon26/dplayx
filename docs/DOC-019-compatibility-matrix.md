@@ -10,7 +10,10 @@ Environments exercised:
 - Wine 9.0 WoW64 (prefix wp-test), clean-env recipe (DEC-005) — non-referee
 - GitHub Actions windows-latest (genuine Microsoft Windows, MSVC) — EV-028,
   phase14-windows-native.txt (runs 48944686707, 48949359337, 48949504503,
-  48949665283, 48950279445 and the final head run)
+  48949665283, 48950279445 and the final head run). Dev freeze v0.0.1-dev
+  (DEC-008, 2026-12-13): run 49071375102 fully green incl. perf harness;
+  see EV-056..060 and evidence/tests/phase24-windows-ci.txt. COM activation
+  remains undemonstrated on this image (orphaned HKLM, EV-038).
 - Linux host unit tests (cargo test --workspace)
 
 | Dimension | Record |

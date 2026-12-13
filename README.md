@@ -100,6 +100,8 @@ All executed on **2026-12-12** (Linux Codespace → cargo-xwin → Wine 9.0, plu
 
 🔏 Archived evidence-build SHA-256: `dplayx.dll` (cargo-xwin) `4cc5a1c1d9e91c877c0141c1902fed77605f26fe011a2fb84d4a5997ff46a1a2` · `dplayx-windows-native.dll` (CI MSVC, run 48985296305) `d53ba500a21ea11a6c156b7d5cfbc7a788995873d64d5e1f1d35337a35943845` — current-code builds are the `windows-native-evidence` artifact of CI run 49004917510.
 
+🧊 **Dev freeze:** version `0.0.1-dev` tagged 2026-12-13 (DEC-008); the GitHub release for `v0.0.1-dev` carries the CI-built `dplayx.dll`. Next milestone is gated on a legacy-Windows oracle environment and a real-game test — see decision log.
+
 Full evidence trail: **EV-001 … EV-056** in [`docs/DOC-018-evidence-register.md`](docs/DOC-018-evidence-register.md) · test logs & harnesses in [`evidence/tests/`](evidence/tests/)
 
 ---

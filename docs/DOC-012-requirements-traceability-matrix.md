@@ -6,6 +6,8 @@ Model (§16.1): Objective -> Requirement -> Evidence/Specification -> Architectu
 Register fields (§16.2): Requirement ID, text (DOC-002), Evidence ID (DOC-018), Specification ID, Component ID, Design ID, Code reference, Test ID, Test result, Release, Status.
 Rules (§16.3): no untracked requirement, no undocumented exception, no release feature without acceptance evidence, no unresolved requirement silently marked complete. This matrix therefore starts with every test result = Not run and status = Draft until G2 baselines it.
 
+Dev freeze (DEC-008, 2026-12-13): version **0.0.1-dev** frozen at the fully green genuine-Windows CI run (EV-056, run 49004726291; re-confirmed 49071375102). Where a row's Result says "Windows pending", the windows-latest suite (winetest FAILS=0, nettest ping/pong, register/unregister, perf) now supplies genuine-Windows evidence for that surface — read those entries with EV-056..060. Rows remain **Draft—partial**: formal closure still requires G-review sign-off (§16.3 rule preserved, nothing silently marked complete). Explicitly still open: REQ-F-010 reliability (not implemented), REQ-F-003 DP8 (out of scope, DEC-007), clean-machine COM activation (OPS rows, EV-038 runner limitation), oracle-differential-only semantics (DOC-020).
+
 | Req ID | Evidence | Component (Blueprint §9 crate) | Planned test | Result | Status |
 |---|---|---|---|---|---|
 | REQ-F-001 | EV-002, EV-007 (candidate; EV-022..025) | dplay2, dplay3, dplay4 | T-API-001 inventory conformance | Wine smoke PASS partial — DP4A vtable complete (EV-025); DP2/3 QI-gated only; Windows pending | Draft—partial |
