@@ -95,6 +95,14 @@ pub struct Msg {
 pub const MAX_QUEUE_MSGS: usize = 65535;
 pub const MAX_QUEUE_BYTES: usize = 64 * 1024 * 1024;
 
+/// Bug hunt 2: remote-entity bounds. Remote names are capped at
+/// the same 4096 bytes as local read_cstr, and remote creation of
+/// players/groups stops at a generous absolute entity cap (local
+/// creation is the app's own process and stays uncapped beyond
+/// dwMaxPlayers).
+pub const MAX_REMOTE_NAME_BYTES: usize = 4096;
+pub const MAX_REMOTE_ENTITIES: usize = 4096;
+
 pub struct SessionInner {
     pub state: SessionState,
     pub players: BTreeMap<u32, PlayerInfo>,
@@ -3177,10 +3185,42 @@ pub(crate) fn player_exists(id: u32) -> bool {
 /// (EnumPlayers CString, GetPlayerName) than through the account blob.
 /// Hunt 2026-12-12 (EV-033).
 fn sanitize_remote_name(name: String) -> String {
-    match name.find('\0') {
+    let mut name = match name.find('\0') {
         Some(pos) => name[..pos].to_string(),
         None => name,
+    };
+    if name.len() > MAX_REMOTE_NAME_BYTES {
+        let mut end = MAX_REMOTE_NAME_BYTES;
+        while end > 0 && !name.is_char_boundary(end) {
+            end -= 1;
+        }
+        name.truncate(end);
     }
+    name
+}
+
+/// True when walking parents up from `parent` reaches `group`
+/// (or cycles): used to reject remote reparenting that would
+/// create a cycle, mirroring the local EV-033 guard.
+fn remote_parent_chain_bad(s: &SessionInner, parent: u32, group: u32) -> bool {
+    let mut cur = parent;
+    for _ in 0..=s.groups.len() {
+        if cur == 0 {
+            return false;
+        }
+        if cur == group {
+            return true;
+        }
+        match s.groups.get(&cur) {
+            Some(g) => cur = g.parent,
+            None => return false,
+        }
+    }
+    true
+}
+
+fn remote_parent_allowed(s: &SessionInner, group: u32, parent: u32) -> bool {
+    parent == 0 || !remote_parent_chain_bad(s, parent, group)
 }
 
 pub(crate) fn enqueue_inbound(from: u32, to: u32, flags: u32, data: Vec<u8>) {
@@ -3232,6 +3272,9 @@ pub(crate) fn add_remote_player(name: String) -> u32 {
         }
         if !can_add_player(s) {
             return None; // host suppresses JOIN_ACK when id == 0 (B1)
+        }
+        if s.players.len() + s.groups.len() >= MAX_REMOTE_ENTITIES {
+            return None;
         }
         let id = s.alloc_id();
         if id == 0 {
@@ -3368,7 +3411,7 @@ pub(crate) fn insert_player_with_id(id: u32, name: String) {
 }
 
 /// Rename an existing player (remote name updates, bug 3.1 fix).
-pub(crate) fn rename_player(id: u32, name: String) {
+pub(crate) fn rename_player(id: u32, name: String) -> bool {
     let name = sanitize_remote_name(name);
     let changed = with_session(|s| {
         // State guard (EV-034): a late NAME_UPDATE after Close/reopen
@@ -3390,6 +3433,7 @@ pub(crate) fn rename_player(id: u32, name: String) {
     if changed {
         queue_sysmsg(sysmsg_set_name(DPPLAYERTYPE_PLAYER, id, &name));
     }
+    changed
 }
 
 /// This endpoint's joined player ID for LEAVE packets (bug 2.4 fix,
@@ -3574,7 +3618,7 @@ pub(crate) fn note_session_lost() {
     signal_player_events(&signal);
 }
 
-pub(crate) fn apply_remote_player_data(id: u32, data: Vec<u8>) {
+pub(crate) fn apply_remote_player_data(id: u32, data: Vec<u8>) -> bool {
     let wire = data.clone();
     let changed = with_session(|s| {
         if s.state != SessionState::Hosting && s.state != SessionState::Joined {
@@ -3594,6 +3638,7 @@ pub(crate) fn apply_remote_player_data(id: u32, data: Vec<u8>) {
     if changed {
         queue_sysmsg(sysmsg_set_data(DPPLAYERTYPE_PLAYER, id, &wire));
     }
+    changed
 }
 
 pub(crate) fn insert_group_with_id(
@@ -3603,9 +3648,10 @@ pub(crate) fn insert_group_with_id(
     flags: u32,
     name: String,
     data: Vec<u8>,
-) {
+    sender: u32,
+) -> Option<u32> {
     if id == 0 {
-        return;
+        return None;
     }
     let name = sanitize_remote_name(name);
     enum Out {
@@ -3615,15 +3661,44 @@ pub(crate) fn insert_group_with_id(
         Unchanged,
         Ignored,
     }
-    let out = with_session(|s| {
+    let (out, eff_parent) = with_session(|s| {
         if s.state != SessionState::Hosting && s.state != SessionState::Joined {
-            return Out::Ignored;
+            return (Out::Ignored, None);
         }
-        match s.groups.get_mut(&id) {
+        // Ownership (bug hunt 2): a peer sender (nonzero) may only
+        // create a group it owns and only update its own groups.
+        // Sender 0 is the authoritative host path (poll_inbound).
+        let existing = s.groups.get(&id).map(|g| (g.owner, g.parent));
+        let eff_parent = match existing {
+            Some((cur_owner, cur_parent)) => {
+                if sender != 0 && cur_owner != sender {
+                    return (Out::Ignored, None);
+                }
+                if remote_parent_allowed(s, id, parent) {
+                    parent
+                } else {
+                    cur_parent
+                }
+            }
+            None => {
+                if sender != 0 && owner != sender {
+                    return (Out::Ignored, None);
+                }
+                if s.players.len() + s.groups.len() >= MAX_REMOTE_ENTITIES {
+                    return (Out::Ignored, None);
+                }
+                if remote_parent_allowed(s, id, parent) {
+                    parent
+                } else {
+                    0
+                }
+            }
+        };
+        let out = match s.groups.get_mut(&id) {
             Some(g) => {
                 let nc = g.name != name;
                 let dc = g.data != data;
-                g.parent = parent;
+                g.parent = eff_parent;
                 g.owner = owner;
                 g.flags = flags;
                 g.name = name;
@@ -3642,7 +3717,7 @@ pub(crate) fn insert_group_with_id(
                     GroupInfo {
                         name,
                         data,
-                        parent,
+                        parent: eff_parent,
                         members: std::collections::BTreeSet::new(),
                         owner,
                         flags,
@@ -3651,7 +3726,8 @@ pub(crate) fn insert_group_with_id(
                 );
                 Out::Created
             }
-        }
+        };
+        (out, Some(eff_parent))
     });
     let snap = with_session(|s| {
         s.groups
@@ -3674,11 +3750,16 @@ pub(crate) fn insert_group_with_id(
             _ => {}
         }
     }
+    eff_parent
 }
 
-pub(crate) fn remove_group_remote(id: u32) {
+pub(crate) fn remove_group_remote(id: u32, sender: u32) -> Option<(String, Vec<u8>, u32, u32)> {
     let snap = with_session(|s| {
         if s.state != SessionState::Hosting && s.state != SessionState::Joined {
+            return None;
+        }
+        // Ownership (bug hunt 2): a peer may delete only its own group.
+        if sender != 0 && s.groups.get(&id).map(|g| g.owner) != Some(sender) {
             return None;
         }
         let dead = s.groups.remove(&id)?;
@@ -3695,18 +3776,23 @@ pub(crate) fn remove_group_remote(id: u32) {
             dead.flags,
         ))
     });
-    if let Some((n, d, p, f)) = snap {
+    let result = snap.clone();
+    if let Some((n, d, p, f)) = result {
         queue_sysmsg(sysmsg_destroy(DPPLAYERTYPE_GROUP, id, &n, &d, p, f));
     }
+    snap
 }
 
-pub(crate) fn apply_remote_group_data(id: u32, data: Vec<u8>) {
+pub(crate) fn apply_remote_group_data(id: u32, data: Vec<u8>, sender: u32) -> bool {
     let changed = with_session(|s| {
         if s.state != SessionState::Hosting && s.state != SessionState::Joined {
             return false;
         }
         match s.groups.get_mut(&id) {
             Some(g) => {
+                if sender != 0 && g.owner != sender {
+                    return false;
+                }
                 let c = g.data != data;
                 if c {
                     g.data = data;
@@ -3725,9 +3811,10 @@ pub(crate) fn apply_remote_group_data(id: u32, data: Vec<u8>) {
         });
         queue_sysmsg(sysmsg_set_data(DPPLAYERTYPE_GROUP, id, &cur));
     }
+    changed
 }
 
-pub(crate) fn apply_remote_group_name(id: u32, name: String) {
+pub(crate) fn apply_remote_group_name(id: u32, name: String, sender: u32) -> bool {
     let name = sanitize_remote_name(name);
     let changed = with_session(|s| {
         if s.state != SessionState::Hosting && s.state != SessionState::Joined {
@@ -3735,6 +3822,9 @@ pub(crate) fn apply_remote_group_name(id: u32, name: String) {
         }
         match s.groups.get_mut(&id) {
             Some(g) => {
+                if sender != 0 && g.owner != sender {
+                    return false;
+                }
                 let c = g.name != name;
                 if c {
                     g.name = name.clone();
@@ -3747,16 +3837,26 @@ pub(crate) fn apply_remote_group_name(id: u32, name: String) {
     if changed {
         queue_sysmsg(sysmsg_set_name(DPPLAYERTYPE_GROUP, id, &name));
     }
+    changed
 }
 
-pub(crate) fn apply_remote_group_member(group: u32, player: u32, add: bool) {
+pub(crate) fn apply_remote_group_member(group: u32, player: u32, add: bool, sender: u32) -> bool {
     let changed = with_session(|s| {
         if s.state != SessionState::Hosting && s.state != SessionState::Joined {
             return false;
         }
+        // Bug hunt 2: only the group owner (or the authoritative
+        // host path, sender 0) may change membership, and peer
+        // adds require an existing player (never the 0 sentinel).
+        // The host path keeps accepting adds for a not-yet-created
+        // local player ID, matching pre-fix replication timing.
+        let player_ok = sender == 0 || !add || (player != 0 && s.players.contains_key(&player));
         let Some(g) = s.groups.get_mut(&group) else {
             return false;
         };
+        if (sender != 0 && g.owner != sender) || !player_ok {
+            return false;
+        }
         if add {
             g.members.insert(player)
         } else {
@@ -3774,9 +3874,10 @@ pub(crate) fn apply_remote_group_member(group: u32, player: u32, add: bool) {
             player,
         ));
     }
+    changed
 }
 
-pub(crate) fn apply_remote_group_parent(parent: u32, group: u32, add: bool) {
+pub(crate) fn apply_remote_group_parent(parent: u32, group: u32, add: bool, sender: u32) -> bool {
     let changed = with_session(|s| {
         if s.state != SessionState::Hosting && s.state != SessionState::Joined {
             return false;
@@ -3784,8 +3885,14 @@ pub(crate) fn apply_remote_group_parent(parent: u32, group: u32, add: bool) {
         if !s.groups.contains_key(&parent) {
             return false;
         }
+        // Bug hunt 2: only the group owner (or authoritative host)
+        // may reparent, and never into its own subtree (EV-033).
+        let parent_ok = !add || remote_parent_allowed(s, group, parent);
         match s.groups.get_mut(&group) {
             Some(g) => {
+                if (sender != 0 && g.owner != sender) || !parent_ok {
+                    return false;
+                }
                 if add {
                     let c = g.parent != parent;
                     g.parent = parent;
@@ -3811,32 +3918,39 @@ pub(crate) fn apply_remote_group_parent(parent: u32, group: u32, add: bool) {
             group,
         ));
     }
+    changed
 }
 
 pub(crate) fn group_owner_of(group: u32) -> u32 {
     with_session(|s| s.groups.get(&group).map(|g| g.owner).unwrap_or(0))
 }
 
-pub(crate) fn apply_remote_group_owner(group: u32, new_owner: u32) {
+pub(crate) fn apply_remote_group_owner(group: u32, new_owner: u32, sender: u32) -> bool {
     let old = with_session(|s| {
         if s.state != SessionState::Hosting && s.state != SessionState::Joined {
             return None;
         }
-        s.groups.get_mut(&group).map(|g| {
-            let old = g.owner;
-            g.owner = new_owner;
-            old
-        })
+        let g = s.groups.get_mut(&group)?;
+        // Bug hunt 2: only the current owner (or the authoritative
+        // host path, sender 0) may transfer group ownership.
+        if sender != 0 && g.owner != sender {
+            return None;
+        }
+        let old = g.owner;
+        g.owner = new_owner;
+        Some(old)
     });
-    if let Some(old_owner) = old {
-        if old_owner != new_owner {
+    match old {
+        Some(old_owner) if old_owner != new_owner => {
             let mut v = vec![0u8; 16];
             put_u32(&mut v, 0, DPSYS_SETGROUPOWNER);
             put_u32(&mut v, 4, group);
             put_u32(&mut v, 8, new_owner);
             put_u32(&mut v, 12, old_owner);
             queue_sysmsg(v);
+            true
         }
+        _ => false,
     }
 }
 
@@ -4872,6 +4986,166 @@ mod tests {
         let (qlen, qbytes) = with_session(|s| (s.queue.len(), s.queued_bytes));
         assert_eq!((qlen, qbytes), (0, 0));
 
+        crate::transport::stop();
+        with_session(|s| s.reset(SessionState::Idle));
+    }
+
+    #[test]
+    fn bh3_remote_name_capped() {
+        // Bug hunt 2: sanitize_remote_name truncated at NUL but had
+        // no length cap, so a remote peer could store ~65KB names
+        // that are then cloned into every roster and sysmsg.
+        // Remote names must be capped like local read_cstr (4096).
+        let _g = session_test_guard();
+        crate::transport::stop();
+        with_session(|s| {
+            s.reset(SessionState::Hosting);
+            s.queue.clear();
+            s.queued_bytes = 0;
+        });
+        insert_player_with_id(1, "Host".to_string());
+        let id = add_remote_player("x".repeat(10_000));
+        assert_ne!(id, 0);
+        let stored = with_session(|s| s.players[&id].name.len());
+        assert!(
+            stored <= 4096,
+            "remote name stored uncapped: {stored} bytes"
+        );
+        with_session(|s| s.reset(SessionState::Idle));
+    }
+
+    #[test]
+    fn bh3_remote_entity_cap() {
+        // Bug hunt 2: with dwMaxPlayers=0 (unlimited) a LAN sender
+        // could grow players/groups without bound via JOIN/GroupAdd.
+        // Remote entity creation must stop at a generous absolute cap.
+        let _g = session_test_guard();
+        crate::transport::stop();
+        with_session(|s| {
+            s.reset(SessionState::Hosting);
+            s.queue.clear();
+            s.queued_bytes = 0;
+        });
+        insert_player_with_id(1, "Host".to_string());
+        for gid in 10000u32..(10000u32 + MAX_REMOTE_ENTITIES as u32 + 10) {
+            insert_group_with_id(gid, 0, 1, 0, "G".to_string(), Vec::new(), 0);
+        }
+        let ngroups = with_session(|s| s.groups.len());
+        assert!(
+            ngroups <= MAX_REMOTE_ENTITIES,
+            "remote groups uncapped: {ngroups}"
+        );
+        assert_eq!(add_remote_player("Late".to_string()), 0);
+        crate::transport::stop();
+        with_session(|s| s.reset(SessionState::Idle));
+    }
+
+    #[test]
+    fn bh3_remote_group_parent_cycle_rejected() {
+        // Bug hunt 2: local AddGroupToGroup rejects self-parenting
+        // and cycles (EV-033), but the remote GroupParent/GroupAdd
+        // paths applied any parent, letting a peer create cycles.
+        let _g = session_test_guard();
+        crate::transport::stop();
+        with_session(|s| {
+            s.reset(SessionState::Hosting);
+            s.queue.clear();
+            s.queued_bytes = 0;
+        });
+        insert_player_with_id(1, "Host".to_string());
+        insert_group_with_id(10, 0, 1, 0, "A".to_string(), Vec::new(), 0);
+        insert_group_with_id(11, 10, 1, 0, "B".to_string(), Vec::new(), 0);
+        // 11 is already a child of 10; parenting 10 under 11 cycles.
+        apply_remote_group_parent(11, 10, true, 0);
+        assert_eq!(with_session(|s| s.groups[&10].parent), 0);
+        // Same via a GroupAdd update carrying a cycling parent:
+        // other fields still apply, the parent must not.
+        insert_group_with_id(10, 11, 1, 0, "A2".to_string(), Vec::new(), 0);
+        assert_eq!(with_session(|s| s.groups[&10].parent), 0);
+        assert_eq!(with_session(|s| s.groups[&10].name.clone()), "A2");
+        with_session(|s| s.reset(SessionState::Idle));
+    }
+
+    #[test]
+    fn bh3_remote_group_member_requires_existing_player() {
+        // Bug hunt 2: remote GroupMember inserted any claimed player
+        // id (incl. phantoms and the 0 sentinel); local
+        // AddPlayerToGroup requires an existing player.
+        let _g = session_test_guard();
+        crate::transport::stop();
+        with_session(|s| {
+            s.reset(SessionState::Hosting);
+            s.queue.clear();
+            s.queued_bytes = 0;
+        });
+        insert_player_with_id(1, "Host".to_string());
+        insert_player_with_id(2, "Peer".to_string());
+        // Group owned by peer 2, so the owner check passes and the
+        // player-existence guard is what rejects phantom adds.
+        insert_group_with_id(10, 0, 2, 0, "A".to_string(), Vec::new(), 0);
+        apply_remote_group_member(10, 999, true, 2);
+        assert!(!with_session(|s| s.groups[&10].members.contains(&999)));
+        apply_remote_group_member(10, 0, true, 2);
+        assert!(!with_session(|s| s.groups[&10].members.contains(&0)));
+        apply_remote_group_member(10, 1, true, 2);
+        assert!(with_session(|s| s.groups[&10].members.contains(&1)));
+        with_session(|s| s.reset(SessionState::Idle));
+    }
+
+    #[test]
+    fn bh3_remote_group_owner_authorization() {
+        // Bug hunt 2: a joined peer (sender != 0) may only create
+        // and modify groups it owns; the host path (sender 0)
+        // stays authoritative. Rejected ops change nothing.
+        let _g = session_test_guard();
+        crate::transport::stop();
+        with_session(|s| {
+            s.reset(SessionState::Hosting);
+            s.queue.clear();
+            s.queued_bytes = 0;
+        });
+        insert_player_with_id(1, "Host".to_string());
+        insert_player_with_id(2, "Peer".to_string());
+        // Group 10 owned by host (1), group 11 owned by peer (2).
+        assert_eq!(
+            insert_group_with_id(10, 0, 1, 0, "HostGroup".to_string(), Vec::new(), 0),
+            Some(0)
+        );
+        assert_eq!(
+            insert_group_with_id(11, 0, 2, 0, "PeerGroup".to_string(), Vec::new(), 0),
+            Some(0)
+        );
+        // Peer 2 cannot rename the host group; its owner and the
+        // authoritative host path can.
+        assert!(!apply_remote_group_name(10, "Hacked".to_string(), 2));
+        assert_eq!(with_session(|s| s.groups[&10].name.clone()), "HostGroup");
+        assert!(apply_remote_group_name(11, "PeerRenamed".to_string(), 2));
+        assert!(apply_remote_group_name(10, "HostRenamed".to_string(), 0));
+        // Peer cannot create a group claiming another owner, nor
+        // overwrite the host group's owner via a GroupAdd update.
+        assert_eq!(
+            insert_group_with_id(12, 0, 1, 0, "X".to_string(), Vec::new(), 2),
+            None
+        );
+        assert!(!with_session(|s| s.groups.contains_key(&12)));
+        assert_eq!(
+            insert_group_with_id(12, 0, 2, 0, "X".to_string(), Vec::new(), 2),
+            Some(0)
+        );
+        assert_eq!(
+            insert_group_with_id(10, 0, 2, 0, "HostGroup".to_string(), Vec::new(), 2),
+            None
+        );
+        assert_eq!(with_session(|s| s.groups[&10].owner), 1);
+        // Peer cannot delete or take over the host group; the
+        // owner can transfer it, after which the peer can delete.
+        assert!(remove_group_remote(10, 2).is_none());
+        assert!(with_session(|s| s.groups.contains_key(&10)));
+        assert!(!apply_remote_group_owner(10, 2, 2));
+        assert_eq!(with_session(|s| s.groups[&10].owner), 1);
+        assert!(apply_remote_group_owner(10, 2, 1));
+        assert_eq!(with_session(|s| s.groups[&10].owner), 2);
+        assert!(remove_group_remote(10, 2).is_some());
         crate::transport::stop();
         with_session(|s| s.reset(SessionState::Idle));
     }

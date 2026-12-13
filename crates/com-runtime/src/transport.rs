@@ -834,9 +834,10 @@ fn host_loop(sock: UdpSocket, my_gen: u64) {
                     resolve_sender(&g.peers, addr)
                 };
                 if let Some(pid) = sender {
-                    super::session::rename_player(pid, win32_abi::ansi_decode(&name));
-                    // B-05: relay the rename to all other peers.
-                    fanout_to_peers(&encode_name_update(pid, &name), Some(addr));
+                    // B-05: relay only renames that actually applied.
+                    if super::session::rename_player(pid, win32_abi::ansi_decode(&name)) {
+                        fanout_to_peers(&encode_name_update(pid, &name), Some(addr));
+                    }
                 }
             }
             Packet::Leave { id: _claimed_id } => {
@@ -860,8 +861,9 @@ fn host_loop(sock: UdpSocket, my_gen: u64) {
             }
             // B-05 replication packets: sender-resolved apply + relay.
             Packet::PlayerData { id: _claimed, data } => {
-                if let Some(pid) = sender_id(&addr) {
-                    super::session::apply_remote_player_data(pid, data.clone());
+                if let Some(pid) = sender_id(&addr)
+                    && super::session::apply_remote_player_data(pid, data.clone())
+                {
                     fanout_to_peers(&encode_player_data(pid, &data), Some(addr));
                 }
             }
@@ -873,48 +875,62 @@ fn host_loop(sock: UdpSocket, my_gen: u64) {
                 name,
                 data,
             } => {
-                if sender_id(&addr).is_some() {
-                    super::session::insert_group_with_id(
+                if let Some(pid) = sender_id(&addr) {
+                    // Relay only applied inserts, with the effective
+                    // parent (a rejected/cycling claimed parent must
+                    // not be fanned out for clients to apply).
+                    if let Some(eff_parent) = super::session::insert_group_with_id(
                         id,
                         parent,
                         owner,
                         flags,
                         win32_abi::ansi_decode(&name),
                         data.clone(),
-                    );
-                    fanout_to_peers(
-                        &encode_group_add(id, parent, owner, flags, &name, &data),
-                        Some(addr),
-                    );
+                        pid,
+                    ) {
+                        fanout_to_peers(
+                            &encode_group_add(id, eff_parent, owner, flags, &name, &data),
+                            Some(addr),
+                        );
+                    }
                 }
             }
             Packet::GroupDel { id } => {
-                if sender_id(&addr).is_some() {
-                    super::session::remove_group_remote(id);
+                if let Some(pid) = sender_id(&addr)
+                    && super::session::remove_group_remote(id, pid).is_some()
+                {
                     fanout_to_peers(&encode_group_del(id), Some(addr));
                 }
             }
             Packet::GroupData { id, data } => {
-                if sender_id(&addr).is_some() {
-                    super::session::apply_remote_group_data(id, data.clone());
+                if let Some(pid) = sender_id(&addr)
+                    && super::session::apply_remote_group_data(id, data.clone(), pid)
+                {
                     fanout_to_peers(&encode_group_data(id, &data), Some(addr));
                 }
             }
             Packet::GroupName { id, name } => {
-                if sender_id(&addr).is_some() {
-                    super::session::apply_remote_group_name(id, win32_abi::ansi_decode(&name));
+                if let Some(pid) = sender_id(&addr)
+                    && super::session::apply_remote_group_name(
+                        id,
+                        win32_abi::ansi_decode(&name),
+                        pid,
+                    )
+                {
                     fanout_to_peers(&encode_group_name(id, &name), Some(addr));
                 }
             }
             Packet::GroupMember { group, player, add } => {
-                if sender_id(&addr).is_some() {
-                    super::session::apply_remote_group_member(group, player, add);
+                if let Some(pid) = sender_id(&addr)
+                    && super::session::apply_remote_group_member(group, player, add, pid)
+                {
                     fanout_to_peers(&encode_group_member(group, player, add), Some(addr));
                 }
             }
             Packet::GroupParent { parent, group, add } => {
-                if sender_id(&addr).is_some() {
-                    super::session::apply_remote_group_parent(parent, group, add);
+                if let Some(pid) = sender_id(&addr)
+                    && super::session::apply_remote_group_parent(parent, group, add, pid)
+                {
                     fanout_to_peers(&encode_group_parent(parent, group, add), Some(addr));
                 }
             }
@@ -923,16 +939,14 @@ fn host_loop(sock: UdpSocket, my_gen: u64) {
                 new_owner,
                 old_owner: _,
             } => {
-                if sender_id(&addr).is_some() {
-                    super::session::apply_remote_group_owner(group, new_owner);
-                    fanout_to_peers(
-                        &encode_group_owner(
-                            group,
-                            new_owner,
-                            super::session::group_owner_of(group),
-                        ),
-                        Some(addr),
-                    );
+                if let Some(pid) = sender_id(&addr) {
+                    let old_owner = super::session::group_owner_of(group);
+                    if super::session::apply_remote_group_owner(group, new_owner, pid) {
+                        fanout_to_peers(
+                            &encode_group_owner(group, new_owner, old_owner),
+                            Some(addr),
+                        );
+                    }
                 }
             }
             _ => {}
@@ -1356,7 +1370,9 @@ pub fn poll_inbound() {
                 super::session::insert_player_with_id(id, win32_abi::ansi_decode(&name))
             }
             Packet::Leave { id } => super::session::remove_player(id),
-            Packet::PlayerData { id, data } => super::session::apply_remote_player_data(id, data),
+            Packet::PlayerData { id, data } => {
+                super::session::apply_remote_player_data(id, data);
+            }
             Packet::GroupAdd {
                 id,
                 parent,
@@ -1364,28 +1380,37 @@ pub fn poll_inbound() {
                 flags,
                 name,
                 data,
-            } => super::session::insert_group_with_id(
-                id,
-                parent,
-                owner,
-                flags,
-                win32_abi::ansi_decode(&name),
-                data,
-            ),
-            Packet::GroupDel { id } => super::session::remove_group_remote(id),
-            Packet::GroupData { id, data } => super::session::apply_remote_group_data(id, data),
+            } => {
+                let _ = super::session::insert_group_with_id(
+                    id,
+                    parent,
+                    owner,
+                    flags,
+                    win32_abi::ansi_decode(&name),
+                    data,
+                    0,
+                );
+            }
+            Packet::GroupDel { id } => {
+                let _ = super::session::remove_group_remote(id, 0);
+            }
+            Packet::GroupData { id, data } => {
+                super::session::apply_remote_group_data(id, data, 0);
+            }
             Packet::GroupName { id, name } => {
-                super::session::apply_remote_group_name(id, win32_abi::ansi_decode(&name))
+                super::session::apply_remote_group_name(id, win32_abi::ansi_decode(&name), 0);
             }
             Packet::GroupMember { group, player, add } => {
-                super::session::apply_remote_group_member(group, player, add)
+                super::session::apply_remote_group_member(group, player, add, 0);
             }
             Packet::GroupParent { parent, group, add } => {
-                super::session::apply_remote_group_parent(parent, group, add)
+                super::session::apply_remote_group_parent(parent, group, add, 0);
             }
             Packet::GroupOwner {
                 group, new_owner, ..
-            } => super::session::apply_remote_group_owner(group, new_owner),
+            } => {
+                super::session::apply_remote_group_owner(group, new_owner, 0);
+            }
             Packet::HostClosed => super::session::note_session_lost(),
             _ => {}
         }

@@ -149,6 +149,16 @@ behavior; “Pending” = needs the stated evidence/environment.
     corrects it on the host; observers briefly see "Guest"
     for a fresh joiner. Accepted (API ordering; bug-hunt
     report item 3).
+22. Peer-originated group replication is owner-only and
+    remotely capped (bug hunt 2, EV-065): a joined peer may
+    only create/modify/delete/reparent/reown groups it owns;
+    remote names are capped at 4096 bytes and remote entity
+    creation stops at 4096 players+groups; remote parents
+    cannot create cycles. The host path (sender 0) stays
+    authoritative. A client game that creates groups with
+    owner 0 or another player's id will not replicate those
+    groups through the host. Accepted security bound;
+    oracle group-authorization semantics unprobed (P2).
 
 ## Explicitly not limitations (verified behavior retained)
 
