@@ -324,25 +324,15 @@ jobs:
           }
           echo "GAME_ALIVE_AFTER_START pid=$($p.Id)"
           if ($env:GAME_MODE -eq "multiplayer") {
-            echo "MODE=multiplayer: keyboard-nav to Multiplayer (Down x3 + Enter)"
+            echo "MODE=multiplayer: press-hold-release on Multiplayer (889,553)"
             Start-Sleep -Seconds 1
-            [System.Windows.Forms.SendKeys]::SendWait("{DOWN}")
-            Start-Sleep -Milliseconds 400
-            [System.Windows.Forms.SendKeys]::SendWait("{DOWN}")
-            Start-Sleep -Milliseconds 400
-            [System.Windows.Forms.SendKeys]::SendWait("{DOWN}")
-            Start-Sleep -Milliseconds 600
-            Shot "game-shot-mp0.png"
-            [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
+            [Mouse]::ClickSlow(889, 553)
             Start-Sleep -Seconds 10
             Shot "game-shot-mp1.png"
             rustc --edition 2024 -O --target i686-pc-windows-msvc evidence/tests/nettest-main.rs -o nettest.exe
             $dllabs = "$PWD\target\i686-pc-windows-msvc\release\dplayx.dll"
             $cp = Start-Process -FilePath "$PWD\nettest.exe" -ArgumentList "client", $dllabs -WorkingDirectory $env:GAME_DIR -RedirectStandardOutput "$PWD\net-client.txt" -PassThru
             Start-Sleep -Seconds 40
-            $p.Refresh()
-            [Mouse]::Foreground($p.MainWindowHandle)
-            Start-Sleep -Seconds 1
             Shot "game-shot-mp2.png"
             echo "--- nettest client log ---"
             Get-Content net-client.txt
