@@ -300,14 +300,13 @@ jobs:
           }
           [System.Windows.Forms.SendKeys]::SendWait("DevLord")
           Start-Sleep -Seconds 1
-          [Mouse]::Click(960, 670)
+          # Keyboard-activate Start Game: mouse clicks are unreliable
+          # here (fast click missed in run 49094140165; slow press
+          # released onto the loaded main menu in run 49093658299).
+          # Enter on the title screen is the default-button press
+          # (verified run 49084430651). Then park cursor neutral.
+          [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
           Start-Sleep -Seconds 3
-          # Park cursor neutral: a lingering Enter/click here could
-          # activate a main-menu button (runs 49092896122/49093658299
-          # landed in Custom Scenarios that way: slow-press title
-          # click released onto the loaded main menu). Fast clicks
-          # (down+up instantly, same screen) verified in run
-          # 49084430651 which reached the main menu cleanly.
           [Mouse]::SetCursorPos(1600, 300)
           Start-Sleep -Seconds 12
           Shot "game-shot2.png"
@@ -322,7 +321,9 @@ jobs:
             $p.Refresh()
             [Mouse]::Foreground($p.MainWindowHandle)
             Start-Sleep -Seconds 1
-            [Mouse]::Click(889, 553)
+            [Mouse]::SetCursorPos(889, 553)
+            Start-Sleep -Milliseconds 700
+            [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
             Start-Sleep -Seconds 10
             Shot "game-shot-mp1.png"
             rustc --edition 2024 -O --target i686-pc-windows-msvc evidence/tests/nettest-main.rs -o nettest.exe
