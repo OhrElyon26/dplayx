@@ -157,7 +157,7 @@ This is a **development build** (version **0.0.1-dev**; terminal-complete per **
 | [`DOC-020`](docs/DOC-020-known-limitations-register.md) | Known limitations register |
 | [`decision-log`](docs/decision-log.md) | DEC-001…DEC-008 |
 
-🧹 Historical zip archives were **reference evidence only** (DEC-002) — their C++ code was never copied into this Rust implementation. The extracted knowledge lives on as the catalogues under `evidence/`; the archives themselves are not in this repo (git history was collapsed to a single commit on 2026-12-12).
+🧹 [`dplayx-source-debug.zip`](dplayx-source-debug.zip) is a source-only archive for debugging. Historical C++ archives were reference evidence only (DEC-002); their code was not copied into this Rust implementation. Extracted knowledge is recorded in the catalogues under `evidence/`.
 
 ---
 
