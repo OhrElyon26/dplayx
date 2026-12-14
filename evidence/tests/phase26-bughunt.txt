@@ -1,0 +1,73 @@
+Bug hunt 3 — audited-clean sweep (2026-12-13, EV-066).
+
+Scope: areas not covered by bug hunts 1-2 (EV-064/EV-065):
+Unicode vtable trampolines (vtable4w), lobby object + class
+factory refcounts, address/name/account size-probe contracts,
+enum snapshot filters, group connection-settings packing,
+transport decode bounds, DISCOVER announce limiter, peer-map
+lifecycle, DllCanUnloadNow accounting, Close/stop/reset paths,
+Send/SendEx routing, GetMessageCount filtering.
+
+Method: production panic/cast/index audits (grep), targeted code
+reads of every function above, existing test suites (workspace
+green at HEAD 9187d08: com-runtime 67 passed).
+
+Findings: no locally-provable defects found. One stale comment
+corrected (secure_open_impl referred to future Phase 11/14 work;
+now documents the Dev simplification directly). No behavior
+change.
+
+Audited clean (specifics):
+- Refcounts: increment_counter saturates, decrement_counter
+  clamps at floor; lobby floor 1 (tested); factory server_locks
+  tracked; can_unload_now checks object/lobby/factory counts,
+  server locks, transport socket, and session state.
+- Factory: DllGetClassObject validates CLSID then IID;
+  CreateInstance dispatches on requested IID (wide/ANSI/lobby)
+  with aggregation rejected; QI(A) identity consistent.
+- Name/address probes: write_dpname and write_dpname_w count
+  BOTH short+long strings in BYTES (EV-054 rule) and write both;
+  get_player_account_w wide length is in bytes; fetch_ansi_name
+  bounds the ANSI fetch (16MiB cap) and reads the short name
+  through its pointer; AnsiDesc/WideDpName null handling is
+  consistent across create/set/open/secure-open slots.
+- Enum trampolines: trampoline_ctx Box stays alive for the ANSI
+  call; enum_sessions_cb_w converts name AND password through
+  their pointers (prior offset bug already fixed + tested).
+- Connection settings: pack/unpack offset tables are
+  bounds-checked (convert offsets retained, total checked
+  against stored length); probe path returns BUFFERTOOSMALL
+  with the unpacked required size and never copies the
+  offsets template out.
+- Decode: JoinAck roster walk uses checked_add and length
+  guards per entry; NameUpdate/Group* length-prefixed fields
+  use read_len_bytes; mutation/truncation fuzz tests exist.
+- Announce limiter: should_announce retains/evicts at
+  MAX_ANNOUNCE_RATE_ENTRIES before inserting.
+- Peer lifecycle: peers entry removed on LEAVE and on
+  DestroyPlayer (EV-039); resolve_sender matches by address
+  only for joined peers; stop() sends HostClosed/LEAVE and
+  clears socket/host/peers/discovered/join_password.
+- Enum sessions: template dwSize validated before field reads;
+  session_available + sanitize_announce_blob bound remote
+  max/current player counts and zero password/reserved fields.
+- Send routing: sender must be local, recipient must exist;
+  group sends expand to member routes; transport-active
+  oversize returns DPERR_SENDTOOBIG before queueing.
+
+Candidates considered and rejected (not proven defects):
+- EnumPlayers with DPENUMPLAYERS_GROUP appends groups
+  regardless of LOCAL/REMOTE bits. No catalogue/oracle
+  definition of the GROUP+LOCAL combination was found in
+  evidence/interfaces, so semantics were left unchanged
+  rather than guessed.
+- Lobby QI serves one lobby object for all measured lobby
+  IIDs; factory CreateInstance dispatches by IID rather than
+  by CLSID. Both are permissive supersets of the measured
+  behaviour; no failing caller is known.
+- SecureOpen ignores security/credentials (documented Dev
+  simplification; see DOC-020 security items).
+
+Residual (unchanged, needs P2 oracle machine / G-review):
+DOC-020 #12/#17-19 differential divergences, #20 QUEUEFULL
+probe, lobby slots 19+ UNKNOWN arity, DPX1 v2 items.

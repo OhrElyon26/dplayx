@@ -2781,9 +2781,9 @@ unsafe fn secure_open_impl(
     _security: *mut c_void,
     _credentials: *mut c_void,
 ) -> u32 {
-    // Security descriptors are recorded nowhere locally in Phase 10;
-    // authentication semantics arrive with the Phase 11/14 work. The
-    // open itself follows exactly the Open contract.
+    // Security descriptors/credentials are accepted and ignored
+    // locally (documented Dev simplification); the open itself
+    // follows exactly the Open contract.
     unsafe { open(this, desc, flags) }
 }
 
