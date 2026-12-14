@@ -38,7 +38,7 @@ Approved blueprint: [`docs/DPLAYX-SDLC-001-blueprint-v1.0.md`](docs/DPLAYX-SDLC-
 
 ## ✨ What's Implemented
 
-- 🎛️ **Complete DP4A surface** — session/player/group lifecycle, FIFO messaging with `SendEx` message IDs and cancellation, connection settings, chat messages, secure open, QI identity across the DP4 family (separate ANSI IID4A and Unicode IID4 objects/vtables), DPMSG_* system messages, and a working COM class factory.
+- 🎛️ **Complete DP4A surface** — session/player/group lifecycle, FIFO messaging with `SendEx` message IDs and cancellation, connection settings, chat messages, secure open, QI identity across the DP4 family (separate ANSI IID4A and Unicode IID4 objects/vtables), DPMSG_* system messages, and a working COM class factory. Hosts reject joins when `DPSESSION_NEWPLAYERSDISABLED` or `DPSESSION_JOINDISABLED` is set.
 - 🛋️ **Lobby object** — `QueryInterface` for the lobby family plus a real slot-5 `EnumAddress` chunk-walk. (Slots beyond 18 are inventoried with UNKNOWN arity in [`evidence/interfaces/lobby-catalogue.*`](evidence/interfaces/lobby-catalogue.json).)
 - 🌐 **Phase 11 UDP transport** — host listener on port **47747**, broadcast discovery, JOIN with host-assigned player IDs and **session-password enforcement**, MSG routing between processes (host-relayed). Wire format documented in [`evidence/interfaces/udp-protocol.md`](evidence/interfaces/udp-protocol.md).
 - 🔐 **FFI safety guards** — panic containment at the ABI boundary (`catch_ffi` → `DPERR_EXCEPTION`), null-checked buffer helpers, checked address builders, aggregation rejection, NULL-callback guards, fallible ID allocation, host-aware `DPCAPS_ISHOST`, refcount-aware `DllCanUnloadNow`.
@@ -90,7 +90,7 @@ All executed on **2026-12-12–13** (Linux Codespace → cargo-xwin → Wine 9.0
 
 | Check | Result |
 |---|---|
-| `cargo test --workspace` | ✅ exit 0 (87 tests) |
+| `cargo test --workspace` | ✅ exit 0 (94 tests) |
 | `cargo clippy --workspace --all-targets` | ✅ exit 0 (8 style warnings, all in com-runtime) |
 | `cargo fmt --all --check` | ✅ clean |
 | Real-Windows smoke (windows-latest CI, run 49118129282) | ✅ **FAILS=0** (72 checks PASS) |
@@ -115,7 +115,7 @@ Full evidence trail: **EV-001 … EV-063** in [`docs/DOC-018-evidence-register.m
    🦀 dplay-types/      GUIDs, HRESULTs, structs, vtable slot map
    🦀 win32-abi/        FFI guards, buffer helpers, registration
    🦀 com-runtime/      COM objects, session engine, lobby, transport
-   🦀 (15 more crates)  engine/provider/protocol scaffolding per §9
+   🦀 (17 more crates)  supporting engines, providers, and protocols
 📁 evidence/            catalogues, header provenance, Wine logs+harnesses, binaries/
 📁 docs/                DOC-001…020 package, decision log (DEC-001…008), RTM
 📁 scripts/build/       ordinal patcher + build helpers
