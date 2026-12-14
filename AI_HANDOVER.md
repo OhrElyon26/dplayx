@@ -1,9 +1,8 @@
 # AI Handover — DPlayX Rust
 
-Snapshot: 2026-12-13, code base `915ce31` (the handover commit sits on
-top of it). This file is the starting point for the next AI. It is a
-map, not evidence: re-derive live state (Step 1 below) before quoting
-any number in it.
+Snapshot: 2026-12-14, code base `8a03622`. This file is the starting
+point for the next AI. It is a map, not evidence: re-derive live state
+(Step 1 below) before quoting any number in it.
 
 ## 0. Mission in three lines
 
@@ -18,7 +17,7 @@ Run these before doing anything else. Expected results are noted so
 you can tell deviation from normal.
 
     git status --short --branch        # on main, clean except untracked
-    git log --oneline -5               # HEAD = newest Docs:/EV- commit
+    git log --oneline -5               # inspect the current HEAD and recent history
     git fetch origin
     git rev-list --left-right --count origin/main...HEAD   # expect: 0 0
     gh run list --limit 5              # latest windows-native: success
