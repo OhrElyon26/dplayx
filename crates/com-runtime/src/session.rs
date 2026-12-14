@@ -3378,6 +3378,11 @@ pub(crate) fn insert_player_with_id(id: u32, name: String) {
         if s.state != SessionState::Hosting && s.state != SessionState::Joined {
             return Outcome::Ignored;
         }
+        // Player and group IDs share one namespace (alloc_id checks
+        // both maps). Reject conflicting remote roster entries too.
+        if !s.players.contains_key(&id) && s.groups.contains_key(&id) {
+            return Outcome::Ignored;
+        }
         match s.players.get_mut(&id) {
             Some(p) => {
                 if p.name == name {
@@ -3698,6 +3703,11 @@ pub(crate) fn insert_group_with_id(
             }
             None => {
                 if sender != 0 && owner != sender {
+                    return (Out::Ignored, None);
+                }
+                // Keep the shared player/group ID namespace intact
+                // when applying remote group creation packets.
+                if s.players.contains_key(&id) {
                     return (Out::Ignored, None);
                 }
                 if s.players.len() + s.groups.len() >= MAX_REMOTE_ENTITIES {
