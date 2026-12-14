@@ -358,6 +358,19 @@ fn can_add_player(s: &SessionInner) -> bool {
     s.max_players == 0 || (s.players.len() as u32) < s.max_players
 }
 
+/// Remote joins must leave capacity for the host's first local player.
+/// Open(CREATE) starts accepting JOINs before the application calls
+/// CreatePlayer, so counting only players already in the map can let a
+/// remote client consume the host's final slot.
+fn can_add_remote_player(s: &SessionInner) -> bool {
+    if s.max_players == 0 {
+        return true;
+    }
+    let host_slot_reserved =
+        usize::from(s.state == SessionState::Hosting && !s.players.contains_key(&1));
+    s.players.len().saturating_add(host_slot_reserved) < s.max_players as usize
+}
+
 /// Remove a player id from every group's membership set (BUG_REPORT B2).
 fn scrub_player_from_groups(s: &mut SessionInner, id: u32) {
     for g in s.groups.values_mut() {
@@ -3273,7 +3286,7 @@ pub(crate) fn add_remote_player(name: String) -> u32 {
         if s.flags & (DPSESSION_NEWPLAYERSDISABLED | DPSESSION_JOINDISABLED) != 0 {
             return None;
         }
-        if !can_add_player(s) {
+        if !can_add_remote_player(s) {
             return None; // host suppresses JOIN_ACK when id == 0 (B1)
         }
         if s.players.len() + s.groups.len() >= MAX_REMOTE_ENTITIES {
