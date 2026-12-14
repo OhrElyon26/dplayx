@@ -3692,7 +3692,9 @@ pub(crate) fn insert_group_with_id(
         let existing = s.groups.get(&id).map(|g| (g.owner, g.parent));
         let eff_parent = match existing {
             Some((cur_owner, cur_parent)) => {
-                if sender != 0 && cur_owner != sender {
+                // Ownership transfers use GROUP_OWNER. A stale or forged
+                // GROUP_ADD must not change the owner as a side effect.
+                if sender != 0 && (cur_owner != sender || owner != cur_owner) {
                     return (Out::Ignored, None);
                 }
                 if remote_parent_allowed(s, id, parent) {
