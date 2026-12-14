@@ -3270,6 +3270,9 @@ pub(crate) fn add_remote_player(name: String) -> u32 {
         if s.state != SessionState::Hosting && s.state != SessionState::Joined {
             return None;
         }
+        if s.flags & (DPSESSION_NEWPLAYERSDISABLED | DPSESSION_JOINDISABLED) != 0 {
+            return None;
+        }
         if !can_add_player(s) {
             return None; // host suppresses JOIN_ACK when id == 0 (B1)
         }
@@ -5037,6 +5040,24 @@ mod tests {
         );
         assert_eq!(add_remote_player("Late".to_string()), 0);
         crate::transport::stop();
+        with_session(|s| s.reset(SessionState::Idle));
+    }
+
+    #[test]
+    fn remote_join_rejected_when_session_disables_new_players_or_joining() {
+        let _g = session_test_guard();
+        crate::transport::stop();
+        for flag in [DPSESSION_NEWPLAYERSDISABLED, DPSESSION_JOINDISABLED] {
+            with_session(|s| {
+                s.reset(SessionState::Hosting);
+                s.flags = flag;
+                s.queue.clear();
+                s.queued_bytes = 0;
+            });
+            insert_player_with_id(1, "Host".to_string());
+            assert_eq!(add_remote_player("Peer".to_string()), 0);
+            assert_eq!(with_session(|s| s.players.len()), 1);
+        }
         with_session(|s| s.reset(SessionState::Idle));
     }
 
